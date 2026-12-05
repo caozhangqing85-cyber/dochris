@@ -1,0 +1,5 @@
+# Only this fictional demo may version generated-layout directories.
+!wiki/
+!wiki/**
+!outputs/
+!outputs/**

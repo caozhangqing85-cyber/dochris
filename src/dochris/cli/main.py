@@ -85,6 +85,13 @@ def main() -> int:
     Returns:
         退出码（0 表示成功，非 0 表示错误）
     """
+    # Explicit read-only audits must not load .env, configure logs or initialize LLMs.
+    from dochris.cli.offline_audit import offline_audit_args
+
+    offline_args = offline_audit_args(sys.argv[1:])
+    if offline_args is not None:
+        return cmd_storage(offline_args)
+
     # 注册资源清理函数（在程序退出时自动调用）
     from dochris.core.llm_client import cleanup_all_clients
 
@@ -418,6 +425,9 @@ def main() -> int:
     parser_storage_audit = storage_subparsers.add_parser("audit", help="只读审计存储重复")
     parser_storage_audit.add_argument("--workspace", help="指定工作区路径")
     parser_storage_audit.add_argument("--json", action="store_true", help="输出 JSON")
+    parser_storage_audit.add_argument(
+        "--check-links", action="store_true", help="只读检查本地笔记链接（须指定 --workspace）"
+    )
     parser_storage_migrate = storage_subparsers.add_parser("migrate", help="预览或应用安全迁移")
     parser_storage_migrate.add_argument("--workspace", help="指定工作区路径")
     parser_storage_migrate.add_argument(

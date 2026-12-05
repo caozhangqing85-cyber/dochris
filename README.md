@@ -229,6 +229,30 @@ docker compose --profile api up -d --build
 
 ### 5 分钟快速体验
 
+#### 无 API Key：只读笔记审计
+
+完成上面的轻量安装后，也可以先运行完全离线的合成演示：
+
+```bash
+python scripts/demo_storage_audit.py
+```
+
+它在临时目录复制虚构笔记，通过真实 CLI 检查重复文件、缺失链接与同名歧义，再验证输入文件和目录没有变化；不需要模型、数据库或云端密钥。示例与预期结果见 [examples/storage-audit](examples/storage-audit)。
+
+对指定的 Dochris 工作区运行：
+
+```bash
+kb storage audit --workspace /absolute/path/to/workspace --json --check-links
+```
+
+显式指定工作区的审计不加载 `.env` 或默认工作区配置，也不初始化日志或模型客户端。去掉 `--check-links` 保持原重复审计 JSON 字段；开启后额外返回 `links`，包含 `source`、`line`、`target`、`status`、`reason`。存在 `missing` 或 `ambiguous` 时仍输出完整报告，但退出码为 1，便于 CI 检查；只有正常或跳过项时为 0（`skipped` 不代表已经验证有效）。工作区不存在、无法读取、UTF-8 错误或不安全扫描软链也会非零退出并返回错误。命令只报告，不迁移、删除或修复目标工作区笔记；Python 自身可能在安装目录产生 `__pycache__`，演示和子进程测试已禁用字节码写入。
+
+检查范围是 `outputs/concepts`、`outputs/summaries`、`wiki/concepts`、`wiki/summaries` 的 `.md` 文件，不是任意 Obsidian 仓库的全量校验。支持 `[[名称]]`、`[[名称|别名]]`、`[[名称#标题]]` 和简单相对 Markdown `.md` 链接。裸 wikilink 在这四个目录按文件名匹配，同名报告 `ambiguous`；带路径的 wikilink 从工作区根解析，Markdown 链接从当前笔记目录解析。标题/块锚点只检查文件部分，不验证锚点内容。
+
+外链、纯锚点、越界路径、内联代码中的链接、图片以及带标题/括号等复杂链接目标报告 `skipped`；围栏代码、引用式链接和 HTML 链接不参与解析。这是有限语法检查器，不是完整 Markdown/Obsidian 解析器。开启链接检查时允许目标仍在工作区内、存在且为普通文件的文件软链别名；扫描目录软链、越界/失效/指向非常规文件的软链会在重复文件哈希前被拒绝，避免读取外部内容。请在没有并发写入的稳定工作区运行。
+
+#### 模型编译体验
+
 ```bash
 # 1. 创建测试目录
 mkdir -p ~/test-kb/raw/pdfs

@@ -34,15 +34,37 @@ def cmd_storage(args: Namespace) -> int:
 
     try:
         if command == "audit":
+            check_links = bool(getattr(args, "check_links", False))
+            if getattr(args, "workspace", None) and not workspace.is_dir():
+                raise StorageMigrationError("工作区必须是已存在的目录")
+            links = None
+            if check_links:
+                if not getattr(args, "workspace", None):
+                    raise StorageMigrationError("链接审计须显式指定 --workspace")
+                from dochris.storage.link_audit import audit_links
+
+                # This preflight rejects scan symlinks before audit_storage hashes files.
+                links = audit_links(workspace)
             audit = audit_storage(workspace)
+            payload = audit.as_dict()
+            if links is not None:
+                payload["links"] = links
             if json_output:
-                _print_json(audit.as_dict())
+                _print_json(payload)
             else:
                 print(f"已扫描 {audit.scanned_files} 个知识文件")
                 print(f"可安全迁移: {len(audit.planned_moves)}")
                 print(f"仅报告保留: {len(audit.retained)}")
                 for item in audit.planned_moves:
                     print(f"  {item.duplicate} -> {item.canonical}")
+                if links is not None:
+                    for item in links["findings"]:
+                        print(
+                            f"  {item['source']}:{item['line']} {item['target']} "
+                            f"{item['status']} ({item['reason']})"
+                        )
+            if links is not None and (links["counts"]["missing"] or links["counts"]["ambiguous"]):
+                return EXIT_FAILURE
             return EXIT_SUCCESS
 
         if command == "migrate":
@@ -88,7 +110,7 @@ def cmd_storage(args: Namespace) -> int:
 
         print("用法: kb storage <audit|migrate|rollback>")
         return EXIT_FAILURE
-    except StorageMigrationError as exc:
+    except (StorageMigrationError, OSError, UnicodeError, RuntimeError) as exc:
         if json_output:
             _print_json({"error": "storage_migration_failed", "detail": str(exc)})
         else:
