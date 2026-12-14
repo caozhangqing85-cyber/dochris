@@ -516,3 +516,67 @@ test('stream EOF without a terminal event surfaces an incomplete stream error', 
 
   assert.equal(detail.code, 'STREAM_INCOMPLETE')
 })
+
+test('all manifests are visible beyond the first server page, without losing auth', async () => {
+  installBrowserMocks()
+  const api = await loadApiModule()
+  const files = Array.from({ length: 1003 }, (_, i) => ({ id: 'SRC-' + i }))
+  globalThis.fetch = async (path, init) => {
+    const url = new URL(path, 'https://example.invalid')
+    assert.equal(init.headers['X-API-Key'], 'secret-key')
+    const start = Number(url.searchParams.get('offset'))
+    const size = Number(url.searchParams.get('limit') ?? 100)
+    return Response.json(files.slice(start, start + Math.min(size, 1000)))
+  }
+  const loaded = await api.getManifests()
+  assert.equal(loaded.length, files.length)
+  assert.equal(loaded.at(-1).id, 'SRC-1002')
+})
+
+test('stream keeps the generation-unavailable marker and unresolved citations', async () => {
+  const api = await loadApiModule()
+  const event = { final_answer: '不可用', llm_unavailable: true, unresolved_refs: ['S99'] }
+  globalThis.fetch = async () => new Response('event: done\ndata: ' + JSON.stringify(event) + '\n\n',
+    { headers: { 'content-type': 'text/event-stream' } })
+  let done
+  await api.queryKnowledgeStream('续借', { callbacks: { onDoneDetailed: value => { done = value } } })
+  assert.equal(done.llm_unavailable, true)
+  assert.deepEqual(done.unresolved_refs, ['S99'])
+})
+
+test('stream distinguishes insufficient evidence from an empty generation', async () => {
+  const api = await loadApiModule()
+  for (const [input, expected] of [[true, true], [false, false], [undefined, false], ['false', false]]) {
+    const event = { final_answer: '', abstained: input, citations: [] }
+    globalThis.fetch = async () => new Response('event: done\ndata: ' + JSON.stringify(event) + '\n\n',
+      { headers: { 'content-type': 'text/event-stream' } })
+    let done
+    await api.queryKnowledgeStream('逾期罚款', { callbacks: { onDoneDetailed: value => { done = value } } })
+    assert.equal(Boolean(done.abstained), expected)
+    assert.equal(done.final_answer, '')
+  }
+})
+
+test('offline demo never reads, transmits or replaces an existing access key', async () => {
+  const calls = installBrowserMocks()
+  const oldDocument = globalThis.document
+  const storageActions = []
+  globalThis.localStorage = {
+    getItem() { storageActions.push('read'); return 'existing-test-key' },
+    setItem() { storageActions.push('write') },
+    removeItem() { storageActions.push('clear') },
+  }
+  globalThis.document = { querySelector: selector => selector.includes('dochris-demo') ? {} : null }
+  try {
+    const api = await loadApiModule()
+    await api.getStatus()
+    api.setApiAccessKey('different-test-key')
+    api.setApiAccessKey('')
+    assert.equal(api.getApiAccessKey(), '')
+    assert.equal(calls[0].init.headers['X-API-Key'], undefined)
+    assert.deepEqual(storageActions, [])
+  } finally {
+    globalThis.document = oldDocument
+    installBrowserMocks()
+  }
+})

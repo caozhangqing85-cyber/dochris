@@ -1,50 +1,38 @@
 @import "tailwindcss";
 
-/* ── OpenDesign Notion Design System — Applied to Dochris KB ── */
-/* Source: GET /api/design-systems/notion via OpenDesign daemon  */
 :root {
-  /* ─── 1. Backgrounds (Notion warm surfaces) ─────────────────── */
-  --bg-body:     #ffffff;
-  --bg-sidebar:  #f6f5f4;       /* Notion Warm White */
-  --bg-card:     #ffffff;
-  --bg-elevated: #f6f5f4;       /* Notion Warm White for elevated surfaces */
-  --bg-hover:    rgba(0, 0, 0, 0.05);  /* Notion translucent hover */
-  --bg-input:    #ffffff;
-  --bg-overlay:  rgba(0, 0, 0, 0.32);
+  --bg-body: #fff;
+  --bg-sidebar: #f4f6f5;
+  --bg-card: #fff;
+  --bg-elevated: #f4f6f5;
+  --bg-hover: rgba(21, 68, 62, 0.06);
+  --bg-input: #fff;
+  --bg-overlay: rgba(15, 34, 39, 0.38);
 
-  /* ─── 2. Primary palette (Notion Blue) ──────────────────────── */
-  --color-primary:        #0075de;   /* Notion Blue */
-  --color-primary-hover:  #005bab;   /* Notion Active Blue */
-  --color-primary-bg:     #f2f9ff;   /* Notion Badge Blue Bg */
-  --color-primary-border: rgba(0, 117, 222, 0.15);
+  --color-primary: #12695c;
+  --color-primary-hover: #0b5149;
+  --color-primary-bg: #eaf6f2;
+  --color-primary-border: #b7dbcf;
+  --status-success: #187144;
+  --status-success-bg: #eaf7ef;
+  --status-success-border: #b4dfc4;
+  --status-warning: #964b0e;
+  --status-warning-bg: #fff6e8;
+  --status-warning-border: #efd6b2;
+  --status-error: #b0373a;
+  --status-error-bg: #fdf0f0;
+  --status-error-border: #efc6c7;
+  --status-info: #215e98;
+  --status-info-bg: #edf5ff;
+  --status-info-border: #c7d9ee;
 
-  /* ─── 3. Status (Notion semantic accents) ───────────────────── */
-  --status-success:        #1aae39;  /* Notion Green */
-  --status-success-bg:     rgba(26, 174, 57, 0.06);
-  --status-success-border: rgba(26, 174, 57, 0.15);
-
-  --status-warning:        #dd5b00;  /* Notion Orange */
-  --status-warning-bg:     rgba(221, 91, 0, 0.06);
-  --status-warning-border: rgba(221, 91, 0, 0.15);
-
-  --status-error:          #d45656;  /* Notion error red */
-  --status-error-bg:       rgba(212, 86, 86, 0.06);
-  --status-error-border:   rgba(212, 86, 86, 0.15);
-
-  --status-info:           #0075de;  /* Notion Blue (dual role) */
-  --status-info-bg:        rgba(0, 117, 222, 0.06);
-  --status-info-border:    rgba(0, 117, 222, 0.15);
-
-  /* ─── 4. Text (Notion warm gray scale) ──────────────────────── */
-  --text-primary:   rgba(0, 0, 0, 0.95);  /* Notion near-black (95% opacity) */
-  --text-secondary: #31302e;               /* Notion Warm Dark */
-  --text-muted:     #615d59;               /* Notion Warm Gray 500 */
-  --text-dimmed:    #a39e98;               /* Notion Warm Gray 300 */
-
-  /* ─── 5. Borders (Notion whisper borders) ───────────────────── */
-  --border-default: rgba(0, 0, 0, 0.1);   /* Notion Whisper Border */
-  --border-subtle:  rgba(0, 0, 0, 0.05);
-  --border-strong:  rgba(0, 0, 0, 0.16);
+  --text-primary: #172d32;
+  --text-secondary: #31474b;
+  --text-muted: #526468;
+  --text-dimmed: #617174;
+  --border-default: #d6dfde;
+  --border-subtle: #e6ecea;
+  --border-strong: #bac8c5;
 
   /* ─── 6. Radius (Notion radius scale) ───────────────────────── */
   --radius-xs:  4px;    /* Buttons, inputs (Notion standard) */
@@ -397,3 +385,136 @@ svg g.nodes > g[role="button"]:focus > circle:first-of-type {
 .streaming-markdown input[type="checkbox"] {
   margin-right: 0.5em;
 }
+
+/* Documents and review */
+a:focus-visible, button:focus-visible, summary:focus-visible, pre:focus-visible {
+  outline: 2px solid #1976c1;
+  outline-offset: 3px;
+}
+main { min-width: 0; }
+nav a[aria-current="page"] { color: var(--color-primary-hover) !important; background: #deeee8 !important; }
+.demo-banner {
+  padding: 9px 24px;
+  background: var(--color-primary-bg);
+  color: var(--color-primary-hover);
+  font-size: 13px;
+  text-align: center;
+}
+.dashboard { max-width: 1120px; padding: 48px 40px; margin: auto; }
+.quiet-button, .source-reader button, .workflow-link, .next-action a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.quiet-button, .source-reader button {
+  border: 1px solid var(--border-default);
+  border-radius: 7px;
+  padding: 6px 12px;
+  background: white;
+  color: var(--color-primary-hover);
+}
+.quiet-button:hover, .source-reader button:hover { background: var(--color-primary-bg); }
+.next-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 28px;
+  min-height: 236px;
+  margin-bottom: 32px;
+  padding: 36px 44px;
+  background: radial-gradient(ellipse at top right, #28675e, transparent 68%), #113f40;
+  border-radius: 18px;
+  color: white;
+}
+.next-action span { font-size: 13px; letter-spacing: .15em; color: #b3e5d5; }
+.next-action h2 { font-weight: 650; font-size: clamp(24px, 2.5vw, 32px); margin: 6px 0; }
+.next-action p { color: #d4e9e5; line-height: 1.8; font-size: 15px; max-width: 32em; }
+.next-action a { color: #123d39; background: #f2fff8; margin-top: 22px; padding: 10px 18px; border-radius: 8px; }
+.next-action a:hover { background: #c7f1dd; text-decoration: none; }
+.paper-stack {
+  position: relative;
+  isolation: isolate;
+  transform: rotate(9deg);
+  flex: none;
+  width: 130px;
+  height: 160px;
+  margin: 0 7% 0 14px;
+  color: #176457;
+  padding: 21px;
+}
+.paper-stack::before, .paper-stack::after {
+  position: absolute;
+  content: '';
+  inset: 0;
+  border-radius: 8px;
+  z-index: -1;
+  box-shadow: 0 12px 18px #092d2d30;
+  background: #f3f7ef;
+}
+.paper-stack::before { background: #85cbb4; transform: rotate(-22deg) translateX(-24px); }
+.paper-stack i { display: block; margin-top: 12px; height: 5px; border-radius: 8px; background: #bed5ca; }
+.paper-stack i:last-child { width: 64%; }
+.library-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 18px; }
+.library-stats a { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 10px; border: 1px solid var(--border-default); padding: 20px; border-radius: 12px; }
+.library-stats a:hover { background: var(--bg-elevated); text-decoration: none; border-color: var(--color-primary-border); }
+.library-stats span { font-size: 14px; color: var(--text-secondary); }
+.library-stats strong { grid-column: 1 / -1; font-size: 28px; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.library-config { margin-top: 24px; padding: 14px 0; color: var(--text-muted); font-size: 14px; }
+summary { cursor: pointer; }
+.library-config dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 12px 0; overflow-wrap: anywhere; }
+.library-config dd { color: var(--text-primary); }
+.section-row { display: flex; align-items: center; gap: 12px; justify-content: space-between; flex-wrap: wrap; font-size: 14px; }
+.flow-step, .review-warning, .stream-panel { margin-bottom: 18px; padding: 12px 18px; border-radius: 10px; overflow-wrap: anywhere; }
+.flow-step, .stream-panel { color: var(--color-primary-hover); background: var(--color-primary-bg); }
+.review-warning { background: var(--status-warning-bg); color: var(--status-warning); }
+.query-tabs { flex-wrap: wrap; }
+.answer-sources, .review-list { overflow-wrap: anywhere; font-size: 14px; line-height: 1.75; }
+.answer-sources { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--border-default); }
+.review-list { margin-bottom: 32px; }
+.answer-sources h2, .review-list h2 { font-size: 17px; font-weight: 650; }
+.answer-sources article, .review-list details {
+  margin-top: 12px;
+  border: 1px solid var(--border-default);
+  border-radius: 10px;
+  padding: 14px 18px;
+  background: var(--bg-card);
+}
+.review-list summary span { margin-left: 12px; color: var(--status-warning); }
+.review-list details[open] { border-color: var(--color-primary-border); }
+.review-body { margin-top: 12px; }
+.answer-sources article p, .review-list p, .source-reader p { color: var(--text-muted); margin: 4px 0; }
+.source-reader { margin: 12px 0 2px; font-size: 14px; overflow-wrap: anywhere; }
+.source-reader p { font-size: 13px; margin: 10px 0; }
+.source-reader pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 42vh;
+  overflow: auto;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: 15px/1.85 var(--font-sans);
+  border-radius: 8px;
+  padding: 16px;
+}
+@media (max-width: 900px) {
+  .library-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .library-stats a { padding: 14px; gap: 6px; }
+  .next-action { padding: 26px; }
+  .paper-stack { display: none; }
+}
+@media (max-width: 600px) {
+  .demo-banner { text-align: left; padding-inline: 20px; }
+  .dashboard .page-header-responsive { flex-direction: row !important; }
+  .review-list summary span { display: block; margin-left: 0; }
+  .query-workspace { overflow-wrap: anywhere; }
+  .query-workspace .section-row { gap: 4px; }
+}
+.query-summary { flex-wrap: wrap; gap: 8px; }
+.query-summary button { white-space: nowrap; }
+.query-summary + .query-tabs ~ div h2 { font-size: 16px; font-weight: 600; color: var(--text-primary); }
+.source-reader mark { color: inherit; background: #ffe29a; scroll-margin-block: 24px; }

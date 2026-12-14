@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom'
+import SourceReader from '@/components/SourceReader'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import {
   PlayCircle, RefreshCw, Loader2, CheckCircle2, XCircle,
@@ -347,7 +349,7 @@ export default function CompilePage() {
 
   // Filter files for the compile view
   const filteredFiles = allFiles.filter((f) => {
-    if (filter && f.status !== filter) return false
+    if (filter && (f.status === 'compile_failed' ? 'failed' : f.status) !== filter) return false
     if (search && !f.title.toLowerCase().includes(search.toLowerCase())) return false
     return true
   })
@@ -475,7 +477,7 @@ export default function CompilePage() {
       </div>
 
       {/* ── Compile Result ── */}
-      {result && (
+      {result && !compileJob && (
         <div style={{
           borderRadius: '4px', padding: 'var(--space-4)', marginBottom: 'var(--space-6)',
           background: resultIsPositive
@@ -585,7 +587,14 @@ export default function CompilePage() {
                 {compileJob.message}：{compileJob.compiled} 个成功
                 {compileJob.failed > 0 && `，${compileJob.failed} 个失败`}
               </span>
-              {partial && failedDocs.length > 0 && (
+              {compileJob.error && <p>{compileJob.error}</p>}
+              {compileJob.compiled > 0 && (
+                <div className="section-row">
+                  <Link className="workflow-link" to="/query">去知识查询 →</Link>
+                  <Link className="workflow-link" to="/quality">检查资料质量</Link>
+                </div>
+              )}
+              {failedDocs.length > 0 && (
                 <ul style={{ margin: 'var(--space-2) 0 0', paddingInlineStart: '18px', fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
                   {failedDocs.slice(0, 10).map((f, i) => (
                     <li key={`${f.src_id}-${i}`} style={{ wordBreak: 'break-word' }}>
@@ -778,7 +787,7 @@ export default function CompilePage() {
                       padding: '8px 16px', fontSize: 'var(--text-sm)', fontWeight: 600,
                       color: promotable ? 'var(--status-success)' : (f.quality_score ?? 0) >= 60 ? 'var(--status-warning)' : 'var(--text-dimmed)',
                     }}>
-                      {f.quality_score ?? '-'}
+                      {['compiled', 'promoted', 'promoted_to_wiki'].includes(f.status) ? f.quality_score ?? '—' : '—'}
                     </td>
                     <td style={{ padding: '8px 16px' }} onClick={(e) => e.stopPropagation()}>
                       <div style={{ display: 'flex', gap: '4px' }}>
@@ -944,7 +953,7 @@ export default function CompilePage() {
               {[
                 { label: '类型', value: selectedFile.type },
                 { label: '大小', value: formatBytes(selectedFile.size_bytes) },
-                { label: '质量分', value: String(selectedFile.quality_score ?? '-'), highlight: true },
+                { label: '质量分', value: String(['compiled', 'promoted', 'promoted_to_wiki'].includes(selectedFile.status) ? selectedFile.quality_score ?? '—' : '—'), highlight: true },
               ].map((item) => (
                 <div key={item.label}>
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)', fontWeight: 600, marginBottom: '2px' }}>{item.label}</div>
@@ -1129,6 +1138,7 @@ export default function CompilePage() {
 
             {/* Actions */}
             <div style={{ display: 'flex', gap: 'var(--space-2)', borderTop: '1px solid var(--border-subtle)', paddingTop: 'var(--space-4)' }}>
+              <SourceReader key={selectedFile.id} id={selectedFile.id} />
               {selectedFile.status === 'compiled' && (
                 <>
                   <button
@@ -1153,7 +1163,7 @@ export default function CompilePage() {
                   )}
                 </>
               )}
-              {selectedFile.status === 'failed' && (
+              {(selectedFile.status === 'failed' || selectedFile.status === 'compile_failed') && (
                 <div style={{
                   padding: 'var(--space-3)', borderRadius: '4px', fontSize: 'var(--text-sm)',
                   background: 'var(--status-info-bg)', color: 'var(--status-info)', fontWeight: 500,

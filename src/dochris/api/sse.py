@@ -160,6 +160,7 @@ def sse_done_event(
     citations: list[dict[str, Any]] | None = None,
     unresolved_refs: list[str] | None = None,
     llm_unavailable: bool = False,
+    abstained: bool = False,
 ) -> str:
     """构建 done 事件。
 
@@ -185,6 +186,8 @@ def sse_done_event(
         data["unresolved_refs"] = unresolved_refs
     if llm_unavailable:
         data["llm_unavailable"] = True
+    if abstained:
+        data["abstained"] = True
     return sse_encode(QueryStreamEventName.DONE, data)
 
 

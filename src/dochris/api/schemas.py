@@ -27,6 +27,7 @@ class SearchResult(BaseModel):
     source: str = ""
     file_path: str = ""
     manifest_id: str | None = None
+    source_hash: str | None = None
     score: float = 0.0
     rerank_score: float | None = None
     rank_source: str = ""
@@ -47,6 +48,9 @@ class Citation(BaseModel):
 
     channel: str = ""
     """检索通道：concept / summary / vector"""
+
+    source_hash: str | None = None
+    """原始导入文件的 SHA-256，区别于检索片段的哈希"""
 
     text_hash: str = ""
     """被引用文本的内容哈希，用于版本追踪"""
@@ -81,6 +85,9 @@ class QueryResponse(BaseModel):
     llm_unavailable: bool = False
     """LLM 生成通道不可用（如未配置 API Key），answer 为降级提示而非真实回答"""
 
+    abstained: bool = False
+    """已检索到候选，但生成器明确判定证据不足，未生成回答。"""
+
     timings: dict[str, float] = {}
     """阶段耗时（秒）：retrieval/rerank/first_token/generation/total"""
 
@@ -97,6 +104,9 @@ class QueryContributionRequest(BaseModel):
     summaries: list[SearchResult] = Field(default_factory=list)
     vector_results: list[SearchResult] = Field(default_factory=list)
     search_sources: list[str] = Field(default_factory=list)
+    citations: list[Citation] = Field(default_factory=list)
+    llm_unavailable: bool = False
+    unresolved_refs: list[str] = Field(default_factory=list)
     answer: str = Field(..., min_length=100, max_length=200_000)
     time_seconds: float = Field(default=0.0, ge=0.0)
 
@@ -188,6 +198,7 @@ class ManifestStats(BaseModel):
     ingested: int = 0
     compiled: int = 0
     failed: int = 0
+    below_threshold: int = 0
     promoted_to_wiki: int = 0
     promoted: int = 0
     by_type: dict[str, int] = Field(default_factory=dict)

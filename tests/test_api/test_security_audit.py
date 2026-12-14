@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -116,7 +117,7 @@ def test_protected_deployment_cannot_rewrite_workspace(tmp_path: Path) -> None:
 
 
 def test_local_only_mode_can_rewrite_workspace(tmp_path: Path) -> None:
-    """SEC-03：local-only 模式保留原有体验，可改写 workspace。"""
+    """兼容旧客户端原样回传当前工作区，不应改写配置文件。"""
     app = create_app()
     env = {
         "DOCHRIS_API_KEY": "",
@@ -129,3 +130,60 @@ def test_local_only_mode_can_rewrite_workspace(tmp_path: Path) -> None:
 
     assert resp.status_code == 200
     assert resp.json()["workspace"] == str(tmp_path)
+    assert not (tmp_path / ".env").exists()
+
+
+@pytest.mark.parametrize("override", ["", "true"])
+def test_config_rejects_live_workspace_switch_before_applying_other_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str
+) -> None:
+    current, other = tmp_path / "current", tmp_path / "other"
+    current.mkdir()
+    env = current / ".env"
+    env.write_text("MODEL=original\n", encoding="utf-8")
+    monkeypatch.setenv("WORKSPACE", str(current))
+    monkeypatch.setenv("MODEL", "original")
+    monkeypatch.setenv("DOCHRIS_ALLOW_WORKSPACE_REWRITE", override)
+    monkeypatch.setenv("DOCHRIS_PRELOAD_EMBEDDING", "false")
+    with TestClient(create_app()) as client:
+        response = client.put(
+            "/api/v1/config", json={"workspace": str(other), "model": "should-not-apply"}
+        )
+        assert response.status_code == 409
+        assert "WORKSPACE" in response.json()["detail"]
+        assert "重启" in response.json()["detail"]
+        assert client.get("/api/v1/config").json()["workspace"] == str(current)
+        assert client.get("/api/v1/status").json()["workspace"] == str(current)
+    assert os.environ["WORKSPACE"] == str(current)
+    assert os.environ["MODEL"] == "original"
+    assert env.read_text(encoding="utf-8") == "MODEL=original\n"
+    assert not other.exists()
+
+
+def test_protected_config_can_save_without_changing_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("MODEL", "old")
+    monkeypatch.setenv("DOCHRIS_API_KEY", "gateway")
+    monkeypatch.setenv("DOCHRIS_ALLOW_WORKSPACE_REWRITE", "false")
+    monkeypatch.setenv("DOCHRIS_PRELOAD_EMBEDDING", "false")
+    with TestClient(create_app(), headers={"X-API-Key": "gateway"}) as client:
+        response = client.put("/api/v1/config", json={"workspace": str(tmp_path), "model": "new"})
+        assert response.status_code == 200
+        assert response.json()["model"] == "new"
+        assert response.json()["workspace"] == str(tmp_path)
+    assert (tmp_path / ".env").read_text(encoding="utf-8") == "MODEL=new\n"
+
+
+def test_configuration_fields_must_fit_one_env_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("WORKSPACE", str(tmp_path))
+    monkeypatch.setenv("MODEL", "old")
+    monkeypatch.setenv("DOCHRIS_PRELOAD_EMBEDDING", "false")
+    with TestClient(create_app()) as client:
+        response = client.put("/api/v1/config", json={"model": "line one\nline two"})
+        assert response.status_code == 422
+    assert os.environ["MODEL"] == "old"
+    assert not (tmp_path / ".env").exists()

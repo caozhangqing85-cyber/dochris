@@ -71,6 +71,9 @@ jobs:
         run: |
           pytest tests/test_write_path_e2e.py \
                  tests/test_storage_migration.py \
+                 tests/test_manifest_recovery.py \
+                 tests/test_eval_report.py \
+                 tests/test_portfolio_eval.py \
                  tests/test_api/ \
                  tests/test_distribution_contracts.py \
                  tests/test_openai_compat_real_transport.py \
@@ -130,6 +133,14 @@ jobs:
       - run: npm run build
       - name: Run isolated browser smoke gate
         run: node e2e/smoke.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the built UI against an isolated offline API
+        working-directory: .
+        run: |
+          python -m pip install -e ".[api]"
+          npm --prefix frontend run test:portfolio
       - name: Validate production Compose contract
         working-directory: .
         run: docker compose --profile api config --quiet

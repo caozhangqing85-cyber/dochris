@@ -64,6 +64,13 @@ async def get_status() -> StatusResponse:
             ingested=status_counter.get("ingested", 0),
             compiled=status_counter.get("compiled", 0),
             failed=failed_count,
+            below_threshold=sum(
+                1
+                for m in manifests
+                if m.get("status") == "compiled"
+                and isinstance(m.get("quality_score"), (int, float))
+                and m["quality_score"] < settings.min_quality_score
+            ),
             promoted_to_wiki=status_counter.get("promoted_to_wiki", 0),
             promoted=status_counter.get("promoted", 0),
             by_type=dict(type_counter),

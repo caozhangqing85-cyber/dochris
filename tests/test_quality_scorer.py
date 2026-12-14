@@ -428,3 +428,12 @@ class TestGetQualityThreshold:
     def test_default_threshold(self) -> None:
         result = get_quality_threshold()
         assert result == 85
+
+
+def test_low_score_warning_does_not_log_document_text(caplog: pytest.LogCaptureFixture) -> None:
+    note = "仅用于测试的私人笔记内容"
+    summary = {"detailed_summary": note}
+    score = score_summary_quality_v4(summary)
+    assert score_summary_quality_v4_report(summary).total == score < 30
+    assert "Low quality score" in caplog.text
+    assert note not in caplog.text

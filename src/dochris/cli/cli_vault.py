@@ -22,7 +22,15 @@ def cmd_vault(args: argparse.Namespace) -> int:
             print('  用法: kb vault seed "<topic>"')
             return 1
 
-        results = seed_from_obsidian(workspace, args.topic)
+        limit = vars(args).get("limit")
+        if limit is None:
+            # 兼容旧版直接调用，命令行解析始终提供 limit。
+            results = seed_from_obsidian(workspace, args.topic)
+        elif limit < 1:
+            print(error("✗ --limit 必须是正整数"))
+            return 1
+        else:
+            results = seed_from_obsidian(workspace, args.topic, limit=limit)
         if results:
             print(f"{success(f'✓ 导入 {len(results)} 个笔记')}")
             return 0

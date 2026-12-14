@@ -1,6 +1,6 @@
-# Dochris
+# DocChris
 
-> **Doc + Chris** — 用 LLM 锻造你的个人知识库
+整理自己的资料，带着问题搜索，再沿着引用核对原文。
 
 [![Python](https://img.shields.io/badge/Python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -11,19 +11,40 @@
 [![Coverage](https://img.shields.io/codecov/c/github/caozhangqing85-cyber/dochris)](https://codecov.io/github/caozhangqing85-cyber/dochris)
 [![Docs](https://img.shields.io/badge/docs-mkdocs-material-blue)](https://caozhangqing85-cyber.github.io/dochris/)
 
-**"Doc"** 代表文档，**"Chris"** 是作者的名字。Dochris 意味着：**让文档为 Chris 服务** — 将海量信息锻造为可用的知识。
+## 从两份笔记开始
 
-Dochris 是一个 AI 驱动的知识库编译系统，通过**四阶段流水线**和**四层信任模型**，将散落的文件转化为结构化、可搜索、可验证的知识库，并支持与 Obsidian 双向同步。
+图书馆的手册说普通图书可以续借一次。活动室的随手记只说读书会**可能**举办。把两份资料放进同一个库，试试系统能否给出续借条件、找到活动尚未确认的证据，并在没有罚款标准时停止摘录。
 
-## 为什么选择 Dochris？
+[三分钟演示与评测对照](docs/PORTFOLIO.md) · [日常使用](docs/QUICKSTART.md) · [示例资料](examples/portfolio)
+
+![DocChris 展开引用并比对导入原文](docs/images/portfolio-source.png)
+
+### 在源码目录启动离线演示
+
+需要 Python 3.11 或更高版本，以及 Node.js 22.13 至 22.x。第一次安装依赖需要联网。演示运行在临时目录中，无需模型、向量数据库或 API 密钥。
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[api]"
+npm --prefix frontend ci
+npm --prefix frontend run build
+python examples/portfolio_demo.py
+```
+
+打开 [本机演示](http://127.0.0.1:8765)，上传 `examples/portfolio/` 下两份 Markdown，编译后提问「图书能续借几次？」。点击「核对原文」检查条件，再从「检查资料质量」进入需要核对的笔记。按 Ctrl+C 正常退出后清除临时资料。
+
+演示使用真实的文件上传、编译任务、规则评分、关键词检索和引用映射。结构提取和问答由本地规则完成，向量检索关闭。运行 `python examples/portfolio_eval.py` 可在 `reports/` 查看逐题记录。
+
+## 日常功能
 
 - **结构化输出**：自动提取摘要、关键点、概念，不再是零散的文件
-- **质量把关**：多维度评分系统（0-100 分），确保只有高质量内容进入知识库
+- **质量复核** 支持按文档检查摘要结构、来源不明和编译错误，并对照托管的文本原件。
 - **信任分层**：四层信任模型，从 LLM 生成到人工精选，逐步提升可信度
 - **多格式支持**：PDF、音频、视频、电子书、文章，一个系统全搞定
 - **Obsidian 联动**：支持双向同步，高质量内容可推送回 Obsidian 笔记库
 - **插件系统**：6 个扩展点，支持自定义解析器、编译前后处理、查询增强
-- **多 LLM 提供商**：OpenAI 兼容、Ollama 本地模型，轻松切换
+- **模型配置** 问答支持 OpenAI 兼容接口和 Ollama。常规编译使用 OpenAI 兼容接口，需单独核对端点。
 - **多向量库**：ChromaDB、FAISS，按需选择
 - **Web UI**：React + Vite 可视化界面（查询、管理、编译、质量仪表盘、知识图谱）
 - **知识图谱**：D3.js 力导向图可视化概念关系
@@ -98,7 +119,7 @@ Dochris 是一个 AI 驱动的知识库编译系统，通过**四阶段流水线
 |------|------|------|
 | **Phase 1 摄入** | 扫描文件、去重、创建 manifest | `manifests/sources/SRC-NNNN.json` |
 | **Phase 2 编译** | LLM 提取结构化内容 | `outputs/` (摘要+概念) |
-| **Phase 3 审核** | 质量评分、污染检测 | 质量分数 0-100 |
+| **Phase 3 查询** | 检索概念、摘要和向量片段 | 回答与结构化引用 |
 | **Phase 4 分发** | 晋升信任层、同步 Obsidian | `wiki/` → `curated/` → Obsidian |
 
 ### 四层信任模型
@@ -112,26 +133,29 @@ Layer 3: locked/      — 锁定保护，不可修改
 
 ### 质量评分系统
 
-总分 100 分，85 分及格：
+当前默认阈值为 85 分，可通过 `MIN_QUALITY_SCORE` 配置。内置 v4 规则的六项正分上限相加为 90 分，模板内容和超长摘要另有扣分。质量分用于筛选需要检查的资料，无法证明事实正确。
 
-| 维度 | 分值 | 说明 |
-|------|------|------|
-| 摘要长度 | 0-35 | 800-1500 字最优 |
-| 关键点完整性 | 0-40 | 4-5 个独立要点 |
-| 学习价值 | 0-25 | 方法/策略/技巧密度 |
-| 信息密度 | 0-10 | 具体技术/工具密度 |
-| 概念完整性 | 0-20 | 3-5 个完整概念 |
+| 维度 | 正分上限 |
+|------|---------:|
+| 详细摘要长度 | 25 |
+| 关键要点 | 30 |
+| 学习价值 | 15 |
+| 信息密度 | 5 |
+| 一句话概括 | 5 |
+| 概念完整性 | 10 |
+
+具体计算见 [评分实现](src/dochris/core/quality_scorer.py)。晋升前还需检查完整性和来源。
 
 ## 快速开始
 
-📖 **新手？** 先看 [5 分钟快速上手指南](docs/QUICKSTART.md)，从安装到查询一步步带你走通。
+[日常使用指南](docs/QUICKSTART.md) 介绍持久工作区、模型配置和导入流程。
 
 ### 系统要求
 
 - Python 3.11+
 - Node.js 22.13+（仅 React Web UI；不支持 Node 23）
 - 4GB+ RAM（推荐 8GB）
-- OpenAI 兼容的 API Key
+- 使用模型生成时需配置对应服务的地址和凭据。离线演示无需密钥。
 
 ### 安装
 
@@ -167,7 +191,7 @@ cp .env.example .env
 在 `.env` 文件中添加：
 
 ```bash
-# LLM API 配置（必需）
+# 使用外部生成服务时的配置示例
 OPENAI_API_KEY=your_api_key_here
 OPENAI_API_BASE=https://open.bigmodel.cn/api/paas/v4
 MODEL=glm-5.1
@@ -190,19 +214,18 @@ LOCAL_LLM_MODEL=qwen:14b
 kb status
 
 # 2. 摄入文件（扫描源文件并创建 manifest）
-kb ingest
+kb ingest ./examples/portfolio
 
 # 3. 编译（LLM 提取结构化内容）
-kb compile 10          # 编译前 10 个文件
+kb compile --limit 10  # 编译前 10 个文件
 kb compile --concurrency 4  # 使用 4 个并发
 
 # 4. 查询知识库
-kb query "费曼技巧"
+kb query "续借规则"
 
 # 5. 质量检查与晋升
 kb quality --report
 kb promote SRC-0001 --to wiki
-kb promote SRC-0001 --to obsidian
 ```
 
 ### 启动 Web UI
@@ -226,26 +249,6 @@ docker compose --profile api up -d --build
 ```
 
 完整产品默认位于 `http://127.0.0.1:3000`，API 仍位于 `http://127.0.0.1:8000`。详细健康检查、端口和持久化说明见 [Docker 部署](docs/advanced/docker.md)。
-
-### 5 分钟快速体验
-
-```bash
-# 1. 创建测试目录
-mkdir -p ~/test-kb/raw/pdfs
-cp your-file.pdf ~/test-kb/raw/pdfs/
-
-# 2. 设置工作区
-export WORKSPACE=~/test-kb
-
-# 3. 摄入文件
-kb ingest
-
-# 4. 编译
-kb compile
-
-# 5. 查看结果
-cat ~/test-kb/outputs/summaries/SRC-0001.md
-```
 
 ## 使用示例
 
@@ -321,7 +324,7 @@ knowledge-base/
 |------|------|
 | `kb status` | 显示系统状态概览 |
 | `kb ingest [path]` | Phase 1: 摄入文件 |
-| `kb compile [limit]` | Phase 2: 编译文档 |
+| `kb compile [--limit N]` | Phase 2: 编译文档 |
 | `kb query "关键词"` | Phase 3: 查询知识库 |
 | `kb promote <id> --to <target>` | 晋升到信任层 |
 | `kb quality [--report]` | 质量检查 |
@@ -450,7 +453,7 @@ A: 这是智谱 API 的内容审核机制。系统会自动清洗敏感词，如
 
 ### Q: 质量评分总是 10 分
 
-A: 这是评分算法与模型输出不匹配的问题。重试编译通常会获得正确分数。
+先在「质量监控」查看缺少的字段和原文，再用 `kb quality --src-id SRC-0001` 检查目标文档。短笔记可能信息准确却结构不完整，反复编译不一定能提高得分。
 
 ### Q: 如何加快编译速度
 

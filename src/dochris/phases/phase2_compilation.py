@@ -33,7 +33,7 @@ from rich.progress import (
 
 # 导入核心模块
 from dochris.core.cache import cache_dir, clear_cache
-from dochris.manifest import get_all_manifests
+from dochris.manifest import get_all_manifests, get_manifest
 from dochris.settings import (
     BATCH_SIZE,
     CACHE_RETENTION_DAYS,
@@ -91,6 +91,8 @@ async def compile_all(
     api_base: str | None = None,
     model: str | None = None,
     progress_callback: Callable[..., None] | None = None,
+    *,
+    source_hashes: dict[str, str] | None = None,
 ) -> None:
     """编译所有待编译的文档
 
@@ -100,6 +102,7 @@ async def compile_all(
         use_openrouter: 是否使用 OpenRouter API
         dry_run: 模拟运行，只显示将要执行的操作
         progress_callback: 编译进度更新回调
+        source_hashes: API 提交时选定的文档 ID 与内容哈希，未指定时只扫描待编译文档
     """
     settings = get_settings()
     workspace = get_default_workspace()
@@ -116,7 +119,11 @@ async def compile_all(
         logger.info(f"✓ 使用默认 API ({selected_model})")
 
     # 获取待编译的 manifest
-    all_manifests = get_all_manifests(workspace, status="ingested")
+    all_manifests = (
+        get_all_manifests(workspace, status="ingested")
+        if source_hashes is None
+        else [{"id": src_id} for src_id in source_hashes]
+    )
 
     if limit:
         all_manifests = all_manifests[:limit]
@@ -212,6 +219,15 @@ async def compile_all(
             emit_progress()
             completed = False
             try:
+                if source_hashes is not None:
+                    # 排队时资料可能被删除、更换或已由其他进程处理，不能改写新状态。
+                    current = get_manifest(workspace, src_id)
+                    if (
+                        not current
+                        or current.get("status") not in {"ingested", "failed"}
+                        or (current.get("content_hash") or "") != source_hashes[src_id]
+                    ):
+                        raise RuntimeError("文档已被删除、替换或处理，请刷新文件列表")
                 result = await worker.compile_document(src_id)
             except asyncio.CancelledError:
                 raise

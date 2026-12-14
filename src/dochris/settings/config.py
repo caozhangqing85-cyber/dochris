@@ -5,6 +5,7 @@ Settings 配置类
 """
 
 import logging
+import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -61,6 +62,13 @@ def _parse_bool(v: str) -> str:
     return "true" if v.lower().strip() in ("true", "1", "yes") else "false"
 
 
+def _parse_temperature(value: str | float) -> float:
+    temperature = float(value)
+    if not math.isfinite(temperature):
+        raise ValueError("LLM_TEMPERATURE 必须是有限数值")
+    return temperature
+
+
 @dataclass
 class Settings:
     """知识库系统配置
@@ -80,6 +88,7 @@ class Settings:
     _env_mapping: ClassVar[dict[str, tuple[str, Any, Callable | None]]] = {
         "model": ("MODEL", "glm-5.1", None),
         "llm_provider": ("LLM_PROVIDER", "openai_compat", None),
+        "llm_temperature": ("LLM_TEMPERATURE", 0.1, _parse_temperature),
         "query_model": ("QUERY_MODEL", "glm-4-flash", None),
         "embedding_model": ("EMBEDDING_MODEL", "BAAI/bge-small-zh-v1.5", None),
         "vector_store": ("VECTOR_STORE", "chromadb", None),

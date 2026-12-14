@@ -100,6 +100,7 @@ markdown_extensions:
 
 nav:
   - 首页: index.md
+  - 三分钟演示与评测: PORTFOLIO.md
   - 快速开始:
     - 安装指南: getting-started/installation.md
     - 快速上手: getting-started/quickstart.md

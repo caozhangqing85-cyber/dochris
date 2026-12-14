@@ -270,14 +270,12 @@ def _log_quality_result(
     logger.debug(f"Quality score={total}/100: {dims_str}")
 
     if total < 30:
-        ds = _safe_str(summary.get("detailed_summary"))
         logger.warning(
-            f"Low quality score detected: {total}. "
-            f"Summary keys: {list(summary.keys())}. "
-            f"Values: ds_type={type(summary.get('detailed_summary')).__name__}, "
-            f"kp_type={type(summary.get('key_points')).__name__}, "
-            f"concepts_type={type(summary.get('concepts')).__name__}, "
-            f"ds_preview={ds[:50] if ds else 'empty'}"
+            "Low quality score detected: %s. Summary length=%s, key points=%s, concepts=%s",
+            total,
+            len(_safe_str(summary.get("detailed_summary"))),
+            len(_safe_list(summary.get("key_points"))),
+            len(_safe_list(summary.get("concepts"))),
         )
 
 

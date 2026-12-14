@@ -26,6 +26,7 @@ Manifest 格式：
 
 import contextlib
 import csv
+import hashlib
 import json
 import logging
 import os
@@ -129,17 +130,34 @@ def _ensure_dirs(workspace_path: Path) -> None:
     (workspace_path / "manifests" / "sources").mkdir(parents=True, exist_ok=True)
 
 
+_SOURCE_SEQUENCE = Path("manifests/source_sequence.json")
+
+
+def _source_sequence(number: int) -> dict:
+    # 也能检出仍是合法 JSON 的数字损坏，避免把旧引用分配给其他资料。
+    return {"max_deleted": number, "sha256": hashlib.sha256(str(number).encode()).hexdigest()}
+
+
+def _max_deleted_src_number(path: Path) -> int:
+    """首次删除前不需要计数文件。已有文件损坏时停止分配，保留现场。"""
+    if path.is_symlink():
+        raise ValueError(f"{path.name} 不能是符号链接，请检查来源编号")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except ValueError as exc:
+        raise ValueError(f"{path.name} 无法读取，请恢复来源编号记录") from exc
+    number = data.get("max_deleted") if isinstance(data, dict) else None
+    if type(number) is not int or number <= 0 or data != _source_sequence(number):
+        raise ValueError(f"{path.name} 校验失败，请恢复来源编号记录")
+    return number
+
+
 def get_next_src_id(workspace_path: Path) -> str:
-    """获取下一个 SRC-ID
-
-    扫描 manifests/sources/ 中最大的 SRC-NNNN 编号，返回 SRC-NNNN+1。
-    如果没有任何 manifest，返回 SRC-0001。
-    """
+    """自动编号须高于当前所有来源及已删除来源，防止历史引用指向新文档。"""
     sources_dir = workspace_path / "manifests" / "sources"
-    if not sources_dir.exists():
-        return "SRC-0001"
-
-    max_num = 0
+    max_num = _max_deleted_src_number(workspace_path / _SOURCE_SEQUENCE)
     for f in sources_dir.glob("SRC-*.json"):
         try:
             num = int(f.stem.split("-")[1])
@@ -180,6 +198,9 @@ def create_manifest(
 
     Returns:
         创建的 manifest 字典
+
+    Raises:
+        FileExistsError: 显式指定的来源 ID 已存在
     """
     workspace_path = Path(workspace_path)
     _ensure_dirs(workspace_path)
@@ -188,6 +209,7 @@ def create_manifest(
 
     # 分配 + 写入 + 索引在同一跨进程临界区内完成（P1：并发上传静默覆盖修复）
     with _workspace_write_lock(workspace_path):
+        auto_id = src_id is None
         if src_id is None:
             src_id = get_next_src_id(workspace_path)
 
@@ -215,8 +237,38 @@ def create_manifest(
         # 原子写 + 同步索引（跨进程锁内，防多 worker 交错/覆盖）
         manifest_path = workspace_path / "manifests" / "sources" / f"{src_id}.json"
         with _manifest_lock:
+            if os.path.lexists(manifest_path):
+                raise FileExistsError(f"来源 ID 已存在: {src_id}")
+            index_path = workspace_path / "manifests" / "source_index.csv"
+            try:
+                previous = index_path.stat()
+            except FileNotFoundError:
+                previous = None
             _atomic_write_json(manifest_path, manifest)
-            append_to_index(workspace_path, manifest)
+            try:
+                append_to_index(workspace_path, manifest)
+            except Exception:
+                if not auto_id:
+                    raise
+                # 仅撤销本次分配的新来源和锁内追加的字节，避免重试生成第二个 ID。
+                try:
+                    manifest_path.unlink()
+                    if previous is None:
+                        index_path.unlink(missing_ok=True)
+                    else:
+                        current = index_path.stat()
+                        if (
+                            not os.path.samestat(previous, current)
+                            or current.st_size < previous.st_size
+                        ):
+                            raise OSError("写入期间索引已被替换或截短")
+                        if current.st_size > previous.st_size:
+                            os.truncate(index_path, previous.st_size)
+                except OSError as rollback_error:
+                    raise RuntimeError(
+                        f"{src_id} 写入索引后回滚失败，已保留原始文件，请检查来源记录和索引"
+                    ) from rollback_error
+                raise
 
     return manifest
 
@@ -285,7 +337,7 @@ def get_manifest(workspace_path: Path, src_id: str) -> dict | None:
 
 
 def delete_manifest(workspace_path: Path, src_id: str) -> bool:
-    """删除 manifest JSON 文件并重建索引。
+    """先提交排除目标的派生索引，再删除 manifest JSON 文件。
 
     统一 manifest 删除入口，确保 JSON 文件与 source_index.csv 一致。
 
@@ -294,24 +346,32 @@ def delete_manifest(workspace_path: Path, src_id: str) -> bool:
         src_id: 来源 ID
 
     Returns:
-        True 表示文件已删除，False 表示文件不存在
+        True 表示文件已删除，False 表示文件不存在或操作失败
     """
     manifest_path = workspace_path / "manifests" / "sources" / f"{src_id}.json"
     with _workspace_write_lock(Path(workspace_path)):
         with _manifest_lock:
             if not manifest_path.exists():
                 return False
+            # 先保留已使用的编号。后续步骤失败时原记录仍在，保留编号也无副作用。
+            try:
+                number = src_id.removeprefix("SRC-")
+                if src_id.startswith("SRC-") and number.isdecimal():
+                    sequence = workspace_path / _SOURCE_SEQUENCE
+                    if int(number) > _max_deleted_src_number(sequence):
+                        _atomic_write_json(sequence, _source_sequence(int(number)))
+                _rebuild_index_unlocked(workspace_path, exclude_id=src_id)
+            except Exception as e:
+                logger.error("来源编号或索引更新失败，保留 manifest %s: %s", src_id, e)
+                return False
             try:
                 manifest_path.unlink()
             except OSError as e:
-                logger.warning(f"删除 manifest 失败 {src_id}: {e}")
-                return False
-            # 重建索引以移除该条目（当前已持有 workspace 写锁，必须用免锁变体，
-            # 否则 rebuild_index 内 flock 二次获取会自死锁）
-            try:
-                _rebuild_index_unlocked(workspace_path)
-            except Exception as e:
-                logger.error(f"删除后重建索引失败 {src_id}: {e}")
+                logger.error("删除 manifest 失败 %s: %s", src_id, e)
+                try:
+                    _rebuild_index_unlocked(workspace_path)
+                except Exception:
+                    logger.exception("索引恢复失败，原始 manifest 已保留，请重新构建索引")
                 return False
     return True
 
@@ -334,7 +394,7 @@ def update_manifest_status(
         src_id: 来源 ID
         status: 新状态（ingested, compiled, failed, promoted）
         quality_score: 质量评分
-        error_message: 错误消息（失败时使用）
+        error_message: 失败原因。传空字符串将旧错误清为 None，省略则保留原值
         summary: 编译后的摘要数据
         compiled_summary: 编译后的概念数据
         promoted_to: 晋升目标
@@ -354,7 +414,7 @@ def update_manifest_status(
                 manifest["quality_score"] = quality_score
 
             if error_message is not None:
-                manifest["error_message"] = error_message
+                manifest["error_message"] = error_message or None
 
             if summary is not None:
                 manifest["summary"] = summary
@@ -493,21 +553,42 @@ def get_all_manifests(workspace_path: Path, status: str | None = None) -> list[d
     Returns:
         manifest 列表
     """
-    sources_dir = workspace_path / "manifests" / "sources"
-    if not sources_dir.exists():
-        return []
+    return [
+        m for m in _iter_manifests(workspace_path) if status is None or m.get("status") == status
+    ]
 
-    manifests = []
-    for f in sorted(sources_dir.glob("SRC-*.json")):
+
+def _iter_manifests(workspace_path: Path, *, strict: bool = False) -> Iterator[dict]:
+    """从工作区读取来源记录。"""
+    yield from iter_source_manifests(workspace_path / "manifests" / "sources", strict=strict)
+
+
+def iter_source_manifests(sources_dir: Path, *, strict: bool = False) -> Iterator[dict]:
+    """按来源目录读取。普通查询跳过异常记录，重建索引须拒绝不完整的快照。"""
+    try:
+        paths = sorted(p for p in sources_dir.iterdir() if p.match("SRC-*.json"))
+    except FileNotFoundError:
+        if strict:
+            raise
+        return
+    for path in paths:
         try:
-            with open(f, encoding="utf-8") as fh:
+            with path.open(encoding="utf-8") as fh:
                 m = json.load(fh)
-            if status is None or m.get("status") == status:
-                manifests.append(m)
-        except (json.JSONDecodeError, OSError):
+            if not isinstance(m, dict) or m.get("id") != path.stem:
+                raise ValueError("记录不是对象或 id 与文件名不匹配")
+            # 这些字段用作去重集合与统计分组的键。兼容旧记录缺列或可选值为空。
+            for key in ("status", "type", "trust_level", "content_hash"):
+                if key in ("trust_level", "content_hash") and m.get(key) is None:
+                    continue
+                if key in m and not isinstance(m[key], str):
+                    raise ValueError(f"{key} 字段应为字符串")
+        except (ValueError, OSError) as exc:
+            if strict:
+                raise ValueError(f"无法读取 manifest {path.name}: {exc}") from exc
+            logger.warning("跳过异常 manifest %s: %s", path.name, exc)
             continue
-
-    return manifests
+        yield m
 
 
 def rebuild_index(workspace_path: Path) -> None:
@@ -517,39 +598,35 @@ def rebuild_index(workspace_path: Path) -> None:
         _rebuild_index_unlocked(workspace_path)
 
 
-def _rebuild_index_unlocked(workspace_path: Path) -> None:
-    _ensure_dirs(workspace_path)
+def _rebuild_index_unlocked(workspace_path: Path, *, exclude_id: str | None = None) -> None:
     index_path = workspace_path / "manifests" / "source_index.csv"
-
-    manifests = get_all_manifests(workspace_path)
+    # 已有索引而源目录丢失时，不能用自动创建的空目录覆盖旧索引。
+    if not index_path.exists():
+        _ensure_dirs(workspace_path)
 
     fd, tmp_path = tempfile.mkstemp(suffix=".tmp", dir=str(index_path.parent))
-    os.close(fd)
-    with open(tmp_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.writer(f)
-        writer.writerow(
-            [
-                "id",
-                "title",
-                "type",
-                "date_ingested",
-                "file_path",
-                "content_hash",
-                "status",
-                "quality_score",
-            ]
-        )
-        for m in manifests:
-            writer.writerow(
-                [
-                    m["id"],
-                    m["title"],
-                    m["type"],
-                    m["date_ingested"],
-                    m["file_path"],
-                    m["content_hash"],
-                    m["status"],
-                    m["quality_score"],
-                ]
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=[
+                    "id",
+                    "title",
+                    "type",
+                    "date_ingested",
+                    "file_path",
+                    "content_hash",
+                    "status",
+                    "quality_score",
+                ],
+                extrasaction="ignore",
             )
-    os.replace(tmp_path, index_path)
+            writer.writeheader()
+            for m in _iter_manifests(workspace_path, strict=True):
+                if m["id"] != exclude_id:
+                    writer.writerow(m)
+        os.replace(tmp_path, index_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise

@@ -82,6 +82,8 @@ class CompileJob:
     heartbeat_at: str | None = None
     # 进程内控制位：心跳循环退出标记（不持久化）
     heartbeat_stop: bool = False
+    # 提交时的批次快照，随任务 JSON 持久化。None 只用于兼容旧任务。
+    source_hashes: dict[str, str] | None = None
 
     @property
     def retryable(self) -> bool:
@@ -171,6 +173,7 @@ class CompileJobManager:
         retry_of: str | None = None,
         timeout_seconds: float | None = None,
         idempotency_key: str | None = None,
+        source_hashes: dict[str, str] | None = None,
     ) -> tuple[CompileJob, bool]:
         """提交编译任务。
 
@@ -200,6 +203,7 @@ class CompileJobManager:
             retry_of=retry_of,
             timeout_seconds=timeout_seconds,
             idempotency_key=idempotency_key,
+            source_hashes=source_hashes,
         )
         created = job.job_id not in jobs_before and not (
             pre_active is not None and job.job_id == pre_active.job_id
@@ -217,6 +221,7 @@ class CompileJobManager:
         retry_of: str | None = None,
         timeout_seconds: float | None = None,
         idempotency_key: str | None = None,
+        source_hashes: dict[str, str] | None = None,
     ) -> CompileJob:
         # 支持 BEGIN IMMEDIATE 事务的仓库（SQLite）：原子准入跨进程互斥 + 幂等，
         # 且插入即持久化（fail-closed：持久化失败时抛错，绝不启动无状态任务）
@@ -229,6 +234,7 @@ class CompileJobManager:
                 attempt=attempt,
                 retry_of=retry_of,
                 idempotency_key=idempotency_key,
+                source_hashes=source_hashes,
             )
             try:
                 claimed, existing_record = claim(job.to_record(), idempotency_key, ACTIVE_STATUSES)
@@ -264,6 +270,7 @@ class CompileJobManager:
             attempt=attempt,
             retry_of=retry_of,
             idempotency_key=idempotency_key,
+            source_hashes=source_hashes,
         )
         self._jobs[job.job_id] = job
         if not self._persist(job):

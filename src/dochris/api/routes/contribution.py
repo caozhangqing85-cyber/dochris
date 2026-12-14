@@ -34,7 +34,11 @@ async def create_query_contribution(
 ) -> QueryContributionResponse:
     """将客户端确认的一次完整查询结果显式写入候选区。"""
     settings = get_settings()
-    query_result = payload.model_dump()
+    if payload.llm_unavailable or payload.unresolved_refs:
+        raise HTTPException(
+            status_code=422, detail="生成不可用或存在未匹配的引用，未写入候选知识区"
+        )
+    query_result = payload.model_dump(exclude={"llm_unavailable", "unresolved_refs"})
     try:
         contribution = await asyncio.to_thread(
             auto_contribute_from_query,
@@ -46,7 +50,7 @@ async def create_query_contribution(
         raise HTTPException(status_code=503, detail="候选知识存储暂不可用") from exc
 
     if contribution is None:
-        raise HTTPException(status_code=422, detail="回答内容不足，未写入候选知识区")
+        raise HTTPException(status_code=422, detail="引用与来源不一致，请重新查询后再写入候选区")
 
     return QueryContributionResponse(
         id=contribution["id"],

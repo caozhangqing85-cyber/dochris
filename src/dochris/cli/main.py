@@ -303,7 +303,9 @@ def main() -> int:
     vault_subparsers = parser_vault.add_subparsers(dest="vault_command")
     parser_vault_seed = vault_subparsers.add_parser("seed", help="从 Obsidian 拉取笔记")
     parser_vault_seed.add_argument("topic", help="主题关键词")
-    parser_vault_seed.add_argument("--limit", type=int, default=5, help="拉取数量")
+    parser_vault_seed.add_argument(
+        "--limit", type=int, default=5, help="最多新增的笔记数（正整数，默认 %(default)s）"
+    )
     parser_vault_promote = vault_subparsers.add_parser("promote", help="推送知识到 Obsidian")
     parser_vault_promote.add_argument("src_id", help="manifest ID (如 SRC-0001)")
     parser_vault_list = vault_subparsers.add_parser("list", help="列出关联笔记")

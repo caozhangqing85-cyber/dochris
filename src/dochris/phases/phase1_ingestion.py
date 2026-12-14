@@ -10,11 +10,12 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
@@ -298,14 +299,15 @@ def resolve_path_conflict(
     dst_path = target_dir / filename
     counter = 1
 
-    while dst_path.exists() and counter < max_attempts:
+    # 悬空软链仍占用文件名，不能让复制回退写入它指向的路径。
+    while os.path.lexists(dst_path) and counter < max_attempts:
         stem = Path(filename).stem
         suffix = Path(filename).suffix
         dst_name = f"{stem}_{counter}{suffix}"
         dst_path = target_dir / dst_name
         counter += 1
 
-    if counter >= max_attempts and dst_path.exists():
+    if counter >= max_attempts and os.path.lexists(dst_path):
         logger.error(f"无法解决文件名冲突: {filename} (尝试了 {max_attempts} 次)")
         return None
 
@@ -358,22 +360,47 @@ def ingest_file(entry: dict, progress: dict, logger: logging.Logger) -> bool:
         phase1["stats"]["failed"] += 1
         return False
 
-    # 创建符号链接
-    try:
-        os.symlink(str(src.resolve()), str(dst_path))
-    except OSError as e:
-        logger.warning(f"Symlink failed for {src}: {e}, trying copy")
-        try:
-            import shutil
-
-            shutil.copy2(str(src), str(dst_path))
-        except (OSError, shutil.Error) as e2:
-            logger.error(f"Copy also failed for {src}: {e2}")
-            phase1["stats"]["failed"] += 1
-            return False
-
-    # 记录进度
     rel_dst = str(dst_path.relative_to(KB_PATH))
+    created = None
+    try:
+        try:
+            os.symlink(str(src.resolve()), str(dst_path))
+        except OSError as e:
+            logger.warning(f"无法创建软链，尝试复制 {src}: {e}")
+            # 即使其他进程刚刚占用同名路径，也不会覆盖其内容。
+            with src.open("rb") as source, dst_path.open("xb") as target:
+                created = os.fstat(target.fileno())
+                shutil.copyfileobj(source, target)
+            shutil.copystat(src, dst_path)
+        else:
+            created = dst_path.lstat()
+
+        # 来源记录及其索引写入成功，才能计入进度并参与下次去重。
+        manifest = create_manifest(
+            workspace_path=KB_PATH,
+            src_id=None,
+            title=entry["name"],
+            file_type=category,
+            source_path=src.resolve(),
+            file_path=rel_dst,
+            content_hash=hash_val,
+            size_bytes=entry.get("size", 0),
+        )
+    except (OSError, ValueError, KeyError) as e:
+        logger.error(f"写入原始文件或 manifest 失败: {entry['name']}: {e}")
+        phase1["stats"]["failed"] += 1
+        if created is not None:
+            try:
+                if os.path.samestat(created, dst_path.lstat()):
+                    dst_path.unlink()
+                else:
+                    logger.warning(f"文件已被替换，保留 {rel_dst}")
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_error:
+                logger.warning(f"无法清理未入库文件 {rel_dst}: {cleanup_error}")
+        return False
+
     phase1["ingested_files"][rel_dst] = {
         "source": str(src),
         "hash": hash_val,
@@ -389,22 +416,7 @@ def ingest_file(entry: dict, progress: dict, logger: logging.Logger) -> bool:
     phase1["hash_index"][hash_val] = entry["name"]
     phase1["stats"]["linked"] += 1
 
-    # 创建 manifest；create_manifest 内部会同步追加 source_index.csv
-    try:
-        manifest = create_manifest(
-            workspace_path=KB_PATH,
-            src_id=None,
-            title=entry["name"],
-            file_type=category,
-            source_path=src.resolve(),
-            file_path=rel_dst,
-            content_hash=hash_val or "",
-            size_bytes=entry.get("size", 0),
-        )
-        logger.info(f"  [{category}] {entry['name']} -> {rel_dst} [{manifest['id']}]")
-    except (OSError, ValueError, KeyError) as e:
-        logger.warning(f"  manifest 创建失败: {entry['name']}: {e}")
-
+    logger.info(f"  [{category}] {entry['name']} -> {rel_dst} [{manifest['id']}]")
     return True
 
 
@@ -419,7 +431,7 @@ def run_phase1(
         source_path: 可选的自定义源目录路径（覆盖 SOURCE_PATH 配置）
 
     Returns:
-        统计信息字典
+        total 为累计文件数，linked、skipped 和 failed 仅统计本次执行
     """
     logger.info("=" * 60)
     logger.info("Phase 1: 数据摄入开始")
@@ -486,9 +498,8 @@ def run_phase1(
             "failed": 0,
         }
 
-    # 摄入文件
-    success = 0
-    failed = 0
+    # 进度文件保留累计计数；命令只报告本次新增、重复和失败。
+    previous = progress["phase1"]["stats"].copy()
 
     # 使用 rich 进度条（仅在交互模式且有文件时）
     console = Console()
@@ -505,10 +516,7 @@ def run_phase1(
             task = pbar.add_task("[cyan]摄入文件...", total=len(new_files))
             for i, entry in enumerate(new_files):
                 pbar.update(task, description=f"[cyan]处理: {entry['name'][:40]}")
-                if ingest_file(entry, progress, logger):
-                    success += 1
-                else:
-                    failed += 1
+                ingest_file(entry, progress, logger)
                 pbar.advance(task)
 
                 # 每100个文件保存一次进度
@@ -518,10 +526,7 @@ def run_phase1(
         # 非交互模式或空列表：使用简单循环
         for i, entry in enumerate(new_files):
             logger.info(f"[{i + 1}/{len(new_files)}] 处理: {entry['name']}")
-            if ingest_file(entry, progress, logger):
-                success += 1
-            else:
-                failed += 1
+            ingest_file(entry, progress, logger)
 
             # 每100个文件保存一次进度
             if (i + 1) % 100 == 0:
@@ -532,7 +537,9 @@ def run_phase1(
     save_progress(progress)
 
     # 输出统计（仅写日志文件，CLI 层在 cmd_ingest 中负责打印）
-    stats = progress["phase1"]["stats"]
+    cumulative = progress["phase1"]["stats"]
+    stats = {key: cumulative[key] - previous[key] for key in ("linked", "skipped", "failed")}
+    stats["total"] = cumulative["total"]
     logger.debug(
         f"Phase 1 完成: 总计={stats['total']}, 新增={stats['linked']}, 跳过={stats['skipped']}, 失败={stats['failed']}"
     )
@@ -543,13 +550,14 @@ def run_phase1(
         f"Phase 1 完成: 新增 {stats['linked']} 文件, 跳过 {stats['skipped']} 文件, 失败 {stats['failed']} 文件, 总计 {stats['total']} 文件",
     )
 
-    return cast(dict[str, Any], stats)
+    return stats
 
 
 if __name__ == "__main__":
     logger = setup_logging()
     try:
-        run_phase1(logger)
+        if run_phase1(logger)["failed"]:
+            sys.exit(1)
     except KeyboardInterrupt:
         logger.info("用户中断执行")
         sys.exit(130)

@@ -7,7 +7,7 @@ const sourceUrl = new URL('../src/pages/FilesPage.tsx', import.meta.url)
 test('FilesPage disables no-op failed resets and confirms real mutations', async () => {
   const source = await readFile(sourceUrl, 'utf8')
 
-  assert.match(source, /const failedCount = files\.filter\(\(file\) => file\.status === 'failed'\)\.length/)
+  assert.match(source, /const failedCount = files\.filter\(\(file\) => file\.status === 'failed' \|\| file\.status === 'compile_failed'\)\.length/)
   assert.match(source, /disabled=\{resetting \|\| failedCount === 0\}/)
   assert.match(source, /window\.confirm\(`/)
   assert.match(source, /此操作不会删除源文件/)

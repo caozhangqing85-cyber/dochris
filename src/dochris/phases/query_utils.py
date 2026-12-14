@@ -8,7 +8,8 @@ import re
 
 # 导入统一配置
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -44,10 +45,24 @@ MANIFESTS_PATH = get_manifests_dir()
 # LLM 配置
 MODEL = QUERY_MODEL
 
+
 # 全局缓存
+@dataclass(frozen=True, slots=True)
+class _SourceInfo:
+    """只缓存检索需要的字段，避免为每个匹配项重新读取完整清单。"""
+
+    title: str
+    summary_stems: tuple[str, ...]
+    one_line: str
+    source_hash: str | None
+    available: bool
+
+
 _llm_client_cache: openai.OpenAI | None = None
 _chromadb_client_cache: object | None = None
 _manifest_index_cache: dict[str, str] | None = None  # file_path → src_id 映射
+_source_info_cache: dict[str, _SourceInfo] = {}
+_manifest_index_stamp: tuple[Path, int] | None = None
 _manifest_index_lock = threading.Lock()  # 保护 manifest 索引缓存的锁
 
 
@@ -89,73 +104,98 @@ def setup_logging(logs_path: Path | None = None) -> logging.Logger:
 # ============================================================
 
 
-def _build_manifest_index() -> dict[str, str]:
+def _iter_manifest_concepts(manifest: dict) -> Iterator[tuple[str, str]]:
+    """兼容旧版字符串概念。损坏的条目既不参与检索，也不占用来源映射。"""
+    compiled = manifest.get("compiled_summary")
+    if not isinstance(compiled, dict) or not isinstance(compiled.get("concepts"), list):
+        return
+    for concept in compiled["concepts"]:
+        if isinstance(concept, dict):
+            name = concept.get("name")
+            explanation = concept.get("explanation", "")
+        else:
+            name, explanation = concept, ""
+        if isinstance(name, str) and name.strip() and isinstance(explanation, str):
+            yield name.strip(), explanation.strip()
+
+
+def _source_available(manifest: dict) -> bool:
+    """旧库可能没有状态，只有明确未完成编译的记录才屏蔽其残留产物。"""
+    return manifest.get("status") not in {"ingested", "compiling", "failed", "compile_failed"}
+
+
+def _build_manifest_index(*, sources: dict[str, _SourceInfo] | None = None) -> dict[str, str]:
     """构建文件路径 → manifest ID 的索引缓存
 
-    扫描所有 manifest，建立：
-    - file_path → src_id
-    - title（去特殊字符） → src_id
+    编号摘要以 SRC-ID 为准。旧版标题和概念名只有唯一来源时才可反查。
 
     Returns:
         文件路径到 manifest ID 的映射字典
     """
+    from dochris.manifest import iter_source_manifests
+    from dochris.promote import concept_stems, summary_stems
+
     index: dict[str, str] = {}
-    if not MANIFESTS_PATH.exists():
-        return index
-    for f in MANIFESTS_PATH.glob("SRC-*.json"):
-        try:
-            with open(f, encoding="utf-8") as fh:
-                m = json.load(fh)
-            src_id = m["id"]
-            # 按 file_path 索引
-            fp = m.get("file_path", "")
-            if fp:
-                index[fp] = src_id
-            # 按 title 索引（去特殊字符，用于匹配摘要文件名）
-            title = m.get("title", "")
-            if title:
-                safe_title = re.sub(r'[<>:"/\\|?*]', "", title).strip()[:80]
-                index[f"wiki/summaries/{safe_title}.md"] = src_id
-                index[f"outputs/summaries/{safe_title}.md"] = src_id
-            # 按 concept 名索引（匹配 concepts/{name}.md，从 compiled_summary.concepts 反向建立）
-            compiled = m.get("compiled_summary") or {}
-            if isinstance(compiled, dict):
-                for c in compiled.get("concepts", []):
-                    cname = (
-                        c.get("name", "")
-                        if isinstance(c, dict)
-                        else (c if isinstance(c, str) else "")
-                    )
-                    if cname:
-                        safe_cname = re.sub(r'[<>:"/\\|?*]', "", str(cname)).strip()[:60]
-                        index[f"wiki/concepts/{safe_cname}.md"] = src_id
-                        index[f"outputs/concepts/{safe_cname}.md"] = src_id
-        except (json.JSONDecodeError, OSError, KeyError, UnicodeDecodeError):
-            continue
+    ambiguous: set[str] = set()
+
+    def register(path: str, src_id: str) -> None:
+        if path in ambiguous:
+            return
+        if path in index and index[path] != src_id:
+            ambiguous.add(path)
+            del index[path]
+            return
+        index[path] = src_id
+
+    for m in iter_source_manifests(MANIFESTS_PATH):
+        src_id = m["id"]
+        fp = m.get("file_path")
+        if isinstance(fp, str) and fp:
+            register(fp, src_id)
+        title = m["title"].strip() if isinstance(m.get("title"), str) else ""
+        stems = summary_stems(src_id, title)
+        if sources is not None:
+            compiled = m.get("compiled_summary")
+            line = compiled.get("one_line") if isinstance(compiled, dict) else None
+            sources[src_id] = _SourceInfo(
+                title=title,
+                summary_stems=stems,
+                one_line=line.strip() if isinstance(line, str) else "",
+                source_hash=m.get("content_hash") or None,
+                available=_source_available(m),
+            )
+        for stem in stems:
+            for layer in ("wiki", "outputs"):
+                register(f"{layer}/summaries/{stem}.md", src_id)
+        for name, _ in _iter_manifest_concepts(m):
+            for stem in concept_stems(src_id, name):
+                for layer in ("wiki", "outputs"):
+                    register(f"{layer}/concepts/{stem}.md", src_id)
     return index
 
 
-def _get_manifest_id(file_path: str) -> str | None:
-    """通过文件路径查找 manifest ID
-
-    线程安全：使用锁保护全局缓存。
-    """
-    global _manifest_index_cache
+def _manifest_snapshot() -> tuple[dict[str, str], dict[str, _SourceInfo]]:
+    """路径和来源身份一起更新，避免在生成引用时按复用的编号重新取哈希。"""
+    global _manifest_index_cache, _manifest_index_stamp, _source_info_cache
     with _manifest_index_lock:
-        if _manifest_index_cache is None:
-            _manifest_index_cache = _build_manifest_index()
+        # manifest.py 使用原子替换写入，新增、更新和删除均改变父目录时间。
+        try:
+            stamp = (MANIFESTS_PATH, MANIFESTS_PATH.stat().st_mtime_ns)
+        except OSError:
+            return {}, {}
+        if _manifest_index_cache is None or _manifest_index_stamp != stamp:
+            sources: dict[str, _SourceInfo] = {}
+            _manifest_index_cache = _build_manifest_index(sources=sources)
+            _source_info_cache = sources
+            _manifest_index_stamp = stamp
+        return _manifest_index_cache, _source_info_cache
 
-        # 直接匹配
-        if file_path in _manifest_index_cache:
-            return _manifest_index_cache[file_path]
 
-        # 尝试用文件名部分匹配
-        fname = Path(file_path).name
-        for key, src_id in _manifest_index_cache.items():
-            if Path(key).name == fname:
-                return src_id
-
-        return None
+def _get_manifest_id(file_path: str) -> str | None:
+    """仅兼容明确的工作区路径，避免同名的原文件、摘要、概念相互冒认。"""
+    index, _ = _manifest_snapshot()
+    relative = Path(*Path(file_path).parts[-3:]).as_posix()
+    return index.get(file_path) or index.get(relative)
 
 
 def _get_manifest_status(src_id: str) -> str | None:
@@ -186,6 +226,56 @@ def _get_manifest_status(src_id: str) -> str | None:
 # ============================================================
 
 
+def _search_files(search_dir: Path, sources: dict[str, _SourceInfo]) -> dict[str, Path]:
+    """按实际文件归并标题软链接，保留标题供检索和展示。"""
+    directory = search_dir.resolve()
+    files: dict[str, Path] = {}
+    for path in sorted(search_dir.glob("*.md")):
+        if not path.is_symlink():
+            files.setdefault(path.name, path)
+            continue
+        try:
+            target = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if target.parent == directory and target.suffix == ".md":
+            source = sources.get(target.stem)
+            previous = files.get(target.name)
+            if source and previous and previous.stem in source.summary_stems[1:]:
+                continue
+            files[target.name] = path
+    return files
+
+
+def _compiled_summary_concepts(text: str) -> list[str] | None:
+    """仅识别 CompilerWorker 保存的完整章节顺序。空列表也是合法的编译产物。"""
+    if not text.startswith("# "):
+        return None
+    for heading in ("Key Points", "Detailed Summary", "Concepts"):
+        _, marker, text = text.partition(f"\n## {heading}\n")
+        if not marker:
+            return None
+    return re.findall(r"^- \[\[(.+?)\]\]$", text, re.MULTILINE)
+
+
+def _orphaned_concepts(search_dir: Path, sources: dict[str, _SourceInfo]) -> set[tuple[str, str]]:
+    """只认同层孤立的编号摘要明确列出的概念，无清单的手工笔记仍可检索。"""
+    from dochris.promote import concept_stems
+
+    concepts: set[tuple[str, str]] = set()
+    for path in (search_dir.parent / "summaries").glob("SRC-*.md"):
+        match = re.fullmatch(r"(SRC-\d+)(?:_\d+)?", path.stem)
+        if not match or match[1] in sources or path.is_symlink():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for name in _compiled_summary_concepts(text) or []:
+            concepts.update((stem, name) for stem in concept_stems(match[1], name))
+    return concepts
+
+
 def _keyword_search(
     query: str,
     search_dir: Path,
@@ -209,23 +299,38 @@ def _keyword_search(
     query_lower = query.lower()
     query_terms = _split_query_terms(query_lower)
 
-    # 收集文件并去重：无后缀版本优先于 _SRC-NNNN 后缀版本
-    all_files = sorted(search_dir.glob("*.md"), key=lambda f: f.stem)
-    deduped_files: dict[str, Path] = {}
-    for md_file in all_files:
-        base_stem = re.sub(r"_SRC-\d+$", "", md_file.stem)
-        if base_stem not in deduped_files:
-            deduped_files[base_stem] = md_file
-
-    for md_file in deduped_files.values():
+    index, sources = _manifest_snapshot()
+    orphaned: set[tuple[str, str]] | None = None
+    for filename, md_file in _search_files(search_dir, sources).items():
+        file_path = f"{source_label}/{search_dir.name}/{filename}"
+        src_id = index.get(file_path)
+        source = sources.get(src_id) if src_id else None
+        if source and not source.available:
+            continue
+        # 编号重用后，残留的旧标题软链接可能仍指向这个编号。
+        if (
+            source
+            and search_dir.name == "summaries"
+            and source.title
+            and md_file.name != filename
+            and md_file.stem not in source.summary_stems
+        ):
+            continue
+        if not src_id and search_dir.name == "concepts":
+            suffix = re.search(r"_(SRC-\d+)\.md$", filename)
+            if suffix and suffix.group(1) in sources:
+                # 来源存在，但该编号的当前概念表中没有这个产物。
+                continue
         try:
-            text = md_file.read_text(encoding="utf-8", errors="replace")
+            text = (search_dir / filename).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         text_lower = text.lower()
 
         score = 0
         stem = md_file.stem.lower()
+        if filename != md_file.name and Path(filename).stem.lower() in query_lower:
+            stem = Path(filename).stem.lower()
 
         # 文件名精确匹配
         if stem in query_lower:
@@ -244,11 +349,36 @@ def _keyword_search(
             text_lower,
             query_terms,
         ):
+            if not src_id and search_dir.name == "summaries":
+                # 按软链接实际指向的编号判断。仅有编号或标题不能证明是编译产物。
+                numbered = re.fullmatch(r"(SRC-\d+)(?:_\d+)?\.md", filename)
+                if (
+                    numbered
+                    and numbered[1] not in sources
+                    and _compiled_summary_concepts(text) is not None
+                ):
+                    continue
+            if not src_id and search_dir.name == "concepts" and text.startswith("# "):
+                name, separator, _ = text[2:].partition("\n\n")
+                if separator and "\n" not in name:
+                    if orphaned is None:
+                        orphaned = _orphaned_concepts(search_dir, sources)
+                    if (Path(filename).stem, name) in orphaned:
+                        continue
             item = extract_fn(md_file, text)
+            # 晋升时只复制编号文件，旧标题软链接可能不在 wiki 中。
+            if (
+                source
+                and source.one_line
+                and item.get("one_line") not in (None, "", source.one_line)
+            ):
+                continue
             item["score"] = score
             item["source"] = source_label
             item["file"] = str(md_file)
-            item["manifest_id"] = _get_manifest_id(str(md_file))
+            item["file_path"] = file_path
+            item["manifest_id"] = src_id
+            item["source_hash"] = source.source_hash if source else None
             results.append(item)
 
     results.sort(key=lambda x: x["score"], reverse=True)

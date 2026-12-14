@@ -506,6 +506,64 @@ def discard_candidate(
     return {"success": True, "candidate_id": candidate_id}
 
 
+def _cited_evidence(
+    workspace_path: Path, result: dict[str, Any]
+) -> tuple[list[dict], list[str]] | None:
+    """沿用生成时的编号顺序，按正文首次引用筛选证据。无编号的旧请求保留原行为。"""
+    from dochris.manifest import get_manifest
+    from dochris.phases.query_engine import build_answer_context
+    from dochris.phases.query_pipeline import extract_citations
+
+    # 旧版查询可能夹有字符串概念。保留对应位置，避免后续摘要和向量的编号偏移。
+    concepts = [c if isinstance(c, dict) else {} for c in result.get("concepts", [])]
+    summaries = result.get("summaries", [])
+    vectors = result.get("vector_results", [])
+    declared = result.get("citations", [])
+    _, source_map = build_answer_context(concepts, summaries, vectors)
+    cited, unresolved = extract_citations(result["answer"], source_map)
+    if unresolved or result.get("unresolved_refs") or result.get("llm_unavailable"):
+        return None
+    if not cited and not declared:
+        legacy = [*concepts, *summaries]
+        ids = [item["manifest_id"] for item in legacy if item.get("manifest_id")]
+        return concepts, list(dict.fromkeys(ids))
+
+    by_ref = {c["ref"]: c for c in declared}
+    if declared and (len(by_ref) != len(declared) or by_ref.keys() != {c["ref"] for c in cited}):
+        return None
+
+    hits = [*concepts, *summaries, *vectors]
+    selected = []
+    source_ids: list[str] = []
+    for citation in cited:
+        ref = citation["ref"]
+        item = hits[int(ref[1:]) - 1]
+        given = by_ref.get(ref, {})
+        mid = citation["manifest_id"]
+        if given and given.get("manifest_id") != mid:
+            return None
+        if any(given.get(k) and given[k] != citation[k] for k in ("channel", "source")):
+            return None
+        # text_hash 标识生成时的片段；只有 source_hash 才能核对原始导入版本。
+        digest = given.get("source_hash") or item.get("source_hash")
+        if digest:
+            if not mid or not re.fullmatch(r"SRC-[0-9]{4,}", mid):
+                return None
+            if item.get("source_hash") and item["source_hash"] != digest:
+                return None
+            try:
+                record = get_manifest(workspace_path, mid)
+            except ValueError:
+                return None
+            if not record or record.get("id") != mid or record.get("content_hash") != digest:
+                return None
+        if citation["channel"] == "concept":
+            selected.append(item)
+        if mid and mid not in source_ids:
+            source_ids.append(mid)
+    return selected, source_ids
+
+
 def auto_contribute_from_query(
     workspace_path: Path,
     query_result: dict[str, Any],
@@ -529,7 +587,10 @@ def auto_contribute_from_query(
         return None
 
     query_str = query_result.get("query", "")
-    raw_concepts = query_result.get("concepts", [])
+    evidence = _cited_evidence(workspace_path, query_result)
+    if evidence is None:
+        return None
+    raw_concepts, source_ids = evidence
     concepts = []
     for concept in raw_concepts:
         if not isinstance(concept, dict):
@@ -554,17 +615,6 @@ def auto_contribute_from_query(
             }
         )
     mode = query_result.get("mode", "combined")
-
-    # 提取引用的 manifest IDs
-    source_ids = []
-    for c in concepts:
-        mid = c.get("manifest_id")
-        if mid and mid not in source_ids:
-            source_ids.append(mid)
-    for s in query_result.get("summaries", []):
-        mid = s.get("manifest_id")
-        if mid and mid not in source_ids:
-            source_ids.append(mid)
 
     # 贡献到候选区
     result = contribute_query_result(

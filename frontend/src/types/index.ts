@@ -13,6 +13,7 @@ export interface StatusResponse {
     ingested: number
     compiled: number
     failed: number
+    below_threshold?: number
     promoted_to_wiki: number
     promoted: number
     by_type: Record<string, number>
@@ -40,6 +41,7 @@ export interface Citation {
   source: string
   channel: string
   text_hash: string
+  source_hash?: string | null
   score: number
 }
 
@@ -59,6 +61,7 @@ export interface QueryResponse {
   warnings?: string[]
   /** LLM 生成通道不可用（如未配置 API Key），answer 为降级提示而非真实回答 */
   llm_unavailable?: boolean
+  abstained?: boolean
   timings?: Record<string, number>
   trace_id?: string
 }
@@ -69,6 +72,7 @@ export interface SearchResult {
   source: string
   file_path: string
   manifest_id: string
+  source_hash?: string | null
   score?: number
 }
 

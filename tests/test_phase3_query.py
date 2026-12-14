@@ -324,8 +324,7 @@ class TestPhase3SearchAll:
 class TestPhase3ManifestTracking:
     """测试 manifest 追踪功能"""
 
-    @patch("dochris.phases.query_utils.MANIFESTS_PATH")
-    def test_build_manifest_index(self, mock_path, temp_workspace):
+    def test_build_manifest_index(self, temp_workspace, monkeypatch):
         """测试构建 manifest 索引"""
         from dochris.phases import query_utils
 
@@ -338,15 +337,7 @@ class TestPhase3ManifestTracking:
         }
         manifest_file.write_text(json.dumps(manifest_data, ensure_ascii=False), encoding="utf-8")
 
-        manifests_dir = temp_workspace / "manifests" / "sources"
-        # 直接设置 mock 对象的属性
-        mock_path.__str__ = lambda _: str(manifests_dir)
-        mock_path.exists.return_value = True
-        mock_path.glob = lambda x: list(manifests_dir.glob(x))
-
-        # 清除缓存确保重新读取
-        query_utils._manifest_index_cache = None
-
+        monkeypatch.setattr(query_utils, "MANIFESTS_PATH", manifest_file.parent)
         index = query_utils._build_manifest_index()
 
         assert "wiki/summaries/test.md" in index

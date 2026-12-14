@@ -40,13 +40,16 @@ class TestIndexingPerformance:
 
     def test_manifest_create(self, benchmark, tmp_path: Path) -> None:
         """Manifest 创建性能"""
+        from itertools import count
+
         from dochris.manifest import create_manifest
 
         workspace = tmp_path / "ws"
         workspace.mkdir()
+        ids = count(1)
 
         def create_one() -> dict:
-            idx = hash(str(id(create_one))) % 10000
+            idx = next(ids)
             return create_manifest(
                 workspace_path=workspace,
                 src_id=f"SRC-{idx:04d}",

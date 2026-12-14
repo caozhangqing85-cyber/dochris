@@ -9,7 +9,7 @@ import pytest
 
 from dochris.eval.rag_metrics import compute_generation_metrics
 from dochris.eval.runner import RAGEvaluator
-from dochris.eval.schemas import QueryEvidence
+from dochris.eval.schemas import QueryEvidence, RAGEvalSample
 
 
 def _evidence(text: str, manifest_id: str = "SRC-0001") -> QueryEvidence:
@@ -77,7 +77,7 @@ async def test_eval_report_records_environment_metadata() -> None:
     """每次评测报告必须保存模型/provider/语料/commit 元数据（RAG-06）。"""
     evaluator = RAGEvaluator(k=3, rerank=False, mode="combined", concurrency=2)
 
-    async def fake_query_async(question, **kwargs):
+    async def fake_query_async(question: str, **kwargs: object) -> dict:
         return {
             "query": question,
             "concepts": [],
@@ -88,9 +88,7 @@ async def test_eval_report_records_environment_metadata() -> None:
             "time_seconds": 0.1,
         }
 
-    sample = MagicMock()
-    sample.id = "q1"
-    sample.question = "问题"
+    sample = RAGEvalSample("q1", "问题")
 
     with (
         patch("dochris.phases.phase3_query.query_async", new=fake_query_async),
@@ -122,7 +120,7 @@ async def test_eval_runner_bounded_concurrency_preserves_order() -> None:
     """有界并发（RAG-02）不能打乱结果顺序。"""
     evaluator = RAGEvaluator(concurrency=3)
 
-    async def fake_query_async(question, **kwargs):
+    async def fake_query_async(question: str, **kwargs: object) -> dict:
         await asyncio.sleep(0.01)
         return {
             "query": question,
@@ -134,7 +132,7 @@ async def test_eval_runner_bounded_concurrency_preserves_order() -> None:
             "time_seconds": 0,
         }
 
-    samples = [MagicMock(id=f"q{i}", question=f"问题{i}") for i in range(5)]
+    samples = [RAGEvalSample(f"q{i}", f"问题{i}") for i in range(5)]
 
     with patch("dochris.phases.phase3_query.query_async", new=fake_query_async):
         report = await evaluator.evaluate_dataset(samples)

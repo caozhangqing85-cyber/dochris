@@ -1,11 +1,10 @@
 import { useEffect, useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
-import { FolderOpen, FileCheck, AlertTriangle, Clock, Brain, Database, RefreshCw } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { FolderOpen, Files, Search, ListChecks, RefreshCw, ArrowRight, BookOpenCheck } from 'lucide-react'
 import { getStatus } from '@/lib/api'
 import { classifyRequestError, type RequestErrorInfo } from '@/lib/errors'
 import { withMinDelay } from '@/lib/utils'
 import type { StatusResponse } from '@/types'
-import StatCard from '@/components/ui/StatCard'
 import PageHeader from '@/components/ui/PageHeader'
 import RequestErrorState from '@/components/ui/RequestErrorState'
 import SectionHeader from '@/components/ui/SectionHeader'
@@ -15,7 +14,6 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState<RequestErrorInfo | null>(null)
   const [refreshMsg, setRefreshMsg] = useState('')
-  const navigate = useNavigate()
 
   const load = useCallback(async () => {
     setLoading(true); setLoadError(null)
@@ -58,117 +56,62 @@ export default function DashboardPage() {
   const m = data?.manifests
   const c = data?.config
 
+  const ready = (m?.compiled ?? 0) + (m?.promoted_to_wiki ?? 0) + (m?.promoted ?? 0)
+  const next = !m?.total
+    ? { title: '从第一份资料开始', body: c?.model === 'offline-demo' ? '上传 examples/portfolio 里的两份笔记，试着查一查图书续借规则。' : '先上传一份笔记。编译后就能按内容提问，沿着引用核对原文。', label: '上传文件', path: '/files' }
+    : m.ingested
+      ? { title: `还有 ${m.ingested} 份资料待编译`, body: '编译会整理出摘要、要点和概念，完成后就可以提问。', label: '前往编译', path: '/compile' }
+      : m.failed
+        ? { title: `${m.failed} 份资料编译失败`, body: '先查看失败原因和原文，再决定是否重试。', label: '查看问题', path: '/quality' }
+        : ready
+          ? { title: `${ready} 份资料可以查询`, body: '用自己的话提问，打开引用，确认原文是否支持结论。', label: '去知识查询', path: '/query' }
+          : { title: '查看资料处理进度', body: '文件处理完成后，可以按内容检索和提问。', label: '查看进度', path: '/compile' }
   const stats = [
-    { label: '总文件', value: m?.total ?? '-', color: 'var(--color-primary)', icon: <FolderOpen size={18} /> },
-    { label: '已编译', value: m?.compiled ?? '-', color: 'var(--status-success)', icon: <FileCheck size={18} /> },
-    { label: '待编译', value: m?.ingested ?? '-', color: 'var(--status-info)', icon: <Clock size={18} /> },
-    { label: '失败', value: m?.failed ?? '-', color: 'var(--status-error)', icon: <AlertTriangle size={18} /> },
-  ]
-
-  const actions = [
-    { label: '上传文件', desc: '添加知识源文件', icon: FolderOpen, path: '/files' },
-    { label: '开始编译', desc: '编译待处理文件', icon: FileCheck, path: '/compile' },
-    { label: '查询知识', desc: 'AI 知识检索', icon: Brain, path: '/query' },
-    { label: '知识图谱', desc: '可视化概念关系', icon: Database, path: '/graph' },
+    { label: '总文件', value: m?.total, icon: FolderOpen, path: '/files' },
+    { label: '待编译', value: m?.ingested, icon: Files, path: '/compile' },
+    { label: '可查询', value: m && ready, icon: Search, path: '/query' },
+    { label: '低于阈值', value: m?.below_threshold, icon: ListChecks, path: '/quality' },
   ]
 
   return (
-    <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '100%', margin: '0 auto' }}>
-      <div className="page-header-responsive">
-        <PageHeader title="仪表盘" description={data ? `Dochris 知识库系统 · v${data.version}` : 'Dochris 知识库系统'}
-          actions={
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
-              {refreshMsg && <span style={{ fontSize: 'var(--text-xs)', color: 'var(--status-success)', fontWeight: 500 }}>{refreshMsg}</span>}
-              <button onClick={handleRefresh} disabled={loading}
-                style={{
-                  display: 'inline-flex', alignItems: 'center', gap: '6px',
-                  padding: '6px 12px', borderRadius: '4px',
-                  fontSize: 'var(--text-sm)', border: '1px solid var(--border-default)',
-                  background: 'transparent', color: 'var(--text-muted)', cursor: 'pointer', fontWeight: 500,
-                }}>
-                <RefreshCw size={13} className={loading ? 'animate-spin' : ''} /> 刷新
-              </button>
-            </div>
-          }
-        />
-      </div>
-
-      <SectionHeader title="数据概览" />
-      {m && m.total === 0 && (
-        <div style={{
-          padding: 'var(--space-6)', borderRadius: 'var(--radius-lg)',
-          border: '1px dashed var(--border-default)', marginBottom: 'var(--space-6)',
-          background: 'var(--bg-elevated)', textAlign: 'center',
-        }}>
-          <p style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text-primary)', margin: '0 0 var(--space-2)' }}>
-            知识库还是空的
-          </p>
-          <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', margin: 0 }}>
-            前往「文件管理」上传你的第一份文档，开始构建知识库
-          </p>
+    <div className="page-container dashboard">
+      <PageHeader title="仪表盘" description="个人知识库" actions={
+        <button className="quiet-button" onClick={handleRefresh} disabled={loading}>
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> {refreshMsg || '刷新'}
+        </button>
+      } />
+      <section className="next-action" aria-busy={!m}>
+        <div>
+          <span>下一步</span>
+          <h2>{m ? next.title : '正在读取知识库…'}</h2>
+          {m && <><p>{next.body}</p>
+            <Link to={next.path}>{next.label} <ArrowRight size={16} /></Link>
+          </>}
         </div>
-      )}
-      <div className="grid-responsive" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-4)', marginBottom: 'var(--space-12)' }}>
-        {stats.map((s) => <StatCard key={s.label} {...s} />)}
-      </div>
-
-      <SectionHeader title="快捷操作" />
-      <div className="grid-responsive" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-4)', marginBottom: 'var(--space-12)' }}>
-        {actions.map((a) => (
-          <button key={a.path} onClick={() => navigate(a.path)}
-            style={{
-              textAlign: 'left', borderRadius: 'var(--radius-lg)',
-              padding: 'var(--space-5)',
-              border: '1px solid var(--border-default)',
-              background: 'var(--bg-card)', boxShadow: 'var(--shadow-sm)',
-              cursor: 'pointer', transition: 'box-shadow 200ms cubic-bezier(0.2, 0, 0, 1)',
-            }}
-            onMouseEnter={(e) => e.currentTarget.style.boxShadow = 'var(--shadow-md)'}
-            onMouseLeave={(e) => e.currentTarget.style.boxShadow = 'var(--shadow-sm)'}>
-            <a.icon size={20} style={{ color: 'var(--text-dimmed)', marginBottom: 'var(--space-3)' }} />
-            <div style={{ fontSize: 'var(--text-base)', fontWeight: 600, color: 'var(--text-primary)' }}>{a.label}</div>
-            <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: '2px', fontWeight: 400 }}>{a.desc}</div>
-          </button>
+        <div className="paper-stack" aria-hidden="true"><BookOpenCheck size={48} strokeWidth={1.4} /><i /><i /><i /></div>
+      </section>
+      <SectionHeader title="数据概览" />
+      <div className="library-stats">
+        {stats.map(({ label, icon: Icon, value, path }) => (
+          <Link key={path} to={path}><Icon size={18} /><span>{label}</span><strong>{value ?? '—'}</strong></Link>
         ))}
       </div>
-
+      {m && (m.failed > 0 || !!m.below_threshold) &&
+        <Link className="review-warning section-row" to="/quality">
+          <span>{[m.failed && `${m.failed} 份编译失败`, m.below_threshold && `${m.below_threshold} 份低于 ${c?.min_quality_score} 分`].filter(Boolean).join('，')}</span>
+          核对问题资料 →
+        </Link>}
       {c && (
-        <>
-          <SectionHeader title="系统配置" />
-          <div style={{
-            borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)',
-            border: '1px solid var(--border-default)', background: 'var(--bg-card)',
-            boxShadow: 'var(--shadow-sm)',
-          }}>
-            <div className="grid-responsive-3" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 'var(--space-4) var(--space-8)' }}>
-              {[
-                { label: 'LLM 模型', value: c.model || '-' },
-                { label: '查询模型', value: c.query_model || '-' },
-                { label: 'API Key', value: c.has_api_key ? '已配置' : '未配置', color: c.has_api_key ? 'var(--status-success)' : 'var(--status-error)' },
-                { label: '提供商', value: c.llm_provider || '-' },
-                { label: '质量阈值', value: String(c.min_quality_score) },
-                { label: '工作区', value: c.workspace || '-' },
-              ].map((item) => (
-                <div key={item.label}>
-                  <div style={{
-                    fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)',
-                    marginBottom: '2px', textTransform: 'uppercase',
-                    letterSpacing: '0.125px', fontWeight: 600,
-                  }}>
-                    {item.label}
-                  </div>
-                  <div style={{
-                    fontSize: 'var(--text-sm)', fontWeight: 500,
-                    color: item.color || 'var(--text-primary)',
-                    overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  }}>
-                    {item.value}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </>
+        <details className="library-config">
+          <summary>系统配置 · {c.model || '未选择模型'}</summary>
+          <dl>
+            <dt>查询模型</dt><dd>{c.query_model || c.model || '未设置'}</dd>
+            <dt>质量阈值</dt><dd>{c.min_quality_score} 分</dd>
+            <dt>工作区</dt><dd>{c.model === 'offline-demo' ? '临时演示目录' : c.workspace}</dd>
+            <dt>版本</dt><dd>{data.version}</dd>
+          </dl>
+          <Link className="workflow-link" to="/settings">系统设置</Link>
+        </details>
       )}
     </div>
   )

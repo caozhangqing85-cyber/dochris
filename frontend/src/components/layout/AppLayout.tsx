@@ -4,7 +4,7 @@ import {
   LayoutDashboard, FolderOpen, PlayCircle, Search,
   Target, Activity, Share2, Settings, Menu, X, FileEdit,
 } from 'lucide-react'
-import { getStatus } from '@/lib/api'
+import { getStatus, offlineDemo } from '@/lib/api'
 
 const mainNav = [
   { to: '/', icon: LayoutDashboard, label: '仪表盘' },
@@ -101,6 +101,7 @@ export default function AppLayout() {
     if (previousPathRef.current === location.pathname) return
     previousPathRef.current = location.pathname
 
+    mainContentRef.current?.scrollTo(0, 0)
     const focusHeading = requestAnimationFrame(() => {
       const heading = mainContentRef.current?.querySelector<HTMLElement>('h1')
       if (!heading) return
@@ -142,7 +143,7 @@ export default function AppLayout() {
           <span style={{
             fontSize: '14px', fontWeight: 600,
             color: 'var(--text-primary)', lineHeight: 1.3,
-          }}>Dochris</span>
+          }}>DocChris</span>
         </div>
       </div>
 
@@ -238,9 +239,10 @@ export default function AppLayout() {
               color: '#fff', fontSize: '13px', fontWeight: 700,
               background: 'var(--color-primary)',
             }}>D</div>
-            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)' }}>Dochris</span>
+            <span style={{ fontSize: '14px', fontWeight: 600, color: 'var(--text-primary)' }}>DocChris</span>
           </div>
         </div>
+        {offlineDemo && <div className="demo-banner"><strong>离线演示</strong> · 只摘录检索片段，需核对原文。退出服务后清空临时资料。</div>}
         <Outlet />
       </main>
     </div>

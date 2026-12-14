@@ -379,7 +379,10 @@ class TestCompileEndpoint:
         assert completed["attempt"] == 2
         assert completed["concurrency"] == 3
         assert completed["limit"] == 4
-        assert calls == [
-            {"max_concurrent": 3, "limit": 4, "dry_run": False},
-            {"max_concurrent": 3, "limit": 4, "dry_run": False},
-        ]
+        expected = {
+            "max_concurrent": 3,
+            "limit": 4,
+            "dry_run": False,
+            "source_hashes": {m["id"]: "" for m in manifests[:4]},
+        }
+        assert calls == [expected, expected]

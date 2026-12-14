@@ -29,16 +29,15 @@ def cmd_promote(args: argparse.Namespace) -> int:
 
     workspace = get_default_workspace()
 
-    # 先进行质量门禁检查
-    gate = quality_gate(workspace, src_id)
-    if not gate["passed"]:
-        print(f"{error('✗ 质量门禁未通过')}")
-        print(f"  原因: {gate['reason']}")
-        return 1
-
-    print(f"{info('✓ 质量门禁通过')} (分数: {gate.get('quality_score', 0)})")
-
+    # 门禁只审核首次进入 wiki 的编译产物。后续步骤由各自的来源状态约束。
     if target == "wiki":
+        gate = quality_gate(workspace, src_id)
+        if not gate["passed"]:
+            print(f"{error('✗ 质量门禁未通过')}")
+            print(f"  原因: {gate['reason']}")
+            return 1
+
+        print(f"{info('✓ 质量门禁通过')} (分数: {gate.get('quality_score', 0)})")
         ok = promote_to_wiki(workspace, src_id)
     elif target == "curated":
         ok = promote_to_curated(workspace, src_id)

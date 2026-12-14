@@ -14,6 +14,7 @@ Promote 脚本 — 将编译产物从 outputs/ 晋升到 wiki/ 或 curated/
 
 import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -84,65 +85,106 @@ def _copy_file(src: Path, dst_dir: Path) -> Path:
     return dst
 
 
-def _find_output_file(base_dir: Path, src_id: str, ext: str) -> Path | None:
-    """在目录中查找与 src_id 相关的输出文件
+def summary_stems(src_id: str, title: str) -> tuple[str, ...]:
+    """编译器以来源 ID 为主键，同时兼容已有库按标题命名的摘要。"""
+    stems = [src_id]
+    if title:
+        safe = sanitize_filename(title, max_length=80)
+        if safe.lower().endswith(".md"):
+            stems.append(safe[:-3])
+        stems.extend([safe, re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title)[:80]])
+    # 别名不能指向另一来源的编号文件或它的重名副本。
+    return tuple(
+        stem
+        for stem in dict.fromkeys(stems)
+        if stem and (stem == src_id or not re.fullmatch(r"SRC-\d+(?:_\d+)?", stem, re.I))
+    )
 
-    查找策略：
-    1. 直接匹配 SRC-NNNN.ext
-    2. 遍历目录查找文件内容中包含 src_id 引用的文件
-    """
-    # 策略1：直接文件名匹配
-    direct = base_dir / f"{src_id}{ext}"
-    if direct.exists():
-        return direct
 
+def _find_output_file(base_dir: Path, src_id: str, ext: str, title: str = "") -> Path | None:
+    """优先查找编号摘要，仅在缺失时回退到旧标题格式。"""
+    for stem in summary_stems(src_id, title):
+        path = base_dir / f"{stem}{ext}"
+        if path.is_file():
+            return path
     return None
+
+
+def concept_stems(src_id: str, concept_name: str) -> tuple[str, ...]:
+    """同名概念优先读取编译器保存的带来源编号的版本。"""
+    name = concept_name.strip()
+    cleaned = re.sub(r'[<>:"/\\|?*]', "", name)
+    current = cleaned.replace(" ", "_")[:60]
+    variants = [
+        f"{current}_{src_id}" if current and src_id else "",
+        current,
+        name.replace("/", "_").replace("\\", "_"),
+        sanitize_filename(name, max_length=50),
+        cleaned[:50],
+    ]
+    return tuple(dict.fromkeys(stem for stem in variants if stem))
 
 
 def _find_concept_file(base_dir: Path, src_id: str, concept_name: str) -> Path | None:
-    """查找指定 src_id 下的概念文件，兼容新旧输出结构"""
-    # 新格式：re.sub 清理非法字符，空格替换为下划线，截断 60 字符
-    import re
-
-    new_safe = re.sub(r'[<>:"/\\|?*]', "", concept_name.strip()).replace(" ", "_")[:60]
-    compiler_safe = concept_name.strip().replace("/", "_").replace("\\", "_")
-    sanitized = sanitize_filename(concept_name, max_length=50)
-    candidate_names = [name for name in [new_safe, compiler_safe, sanitized] if name]
-    candidates = []
-    for name in candidate_names:
-        candidates.append(base_dir / src_id / f"{name}.md")
-        candidates.append(base_dir / f"{name}.md")
-    for path in candidates:
-        if path.exists():
-            return path
-
-    # 模糊匹配：在 base_dir 和 src 子目录中搜索包含 concept_name 的文件
+    """兼容编译器现有产物及旧版按来源分目录、按序号命名的概念。"""
+    candidates = concept_stems(src_id, concept_name)
     src_dir = base_dir / src_id
-    for search_dir in [src_dir, base_dir]:
-        if not search_dir.exists():
+    for directory in (src_dir, base_dir):
+        for stem in candidates:
+            path = directory / f"{stem}.md"
+            if path.is_file():
+                return path
+
+    title_pattern = re.compile(rf"^#\s+{re.escape(concept_name.strip())}\s*$")
+    for directory in (src_dir, base_dir):
+        if not directory.is_dir():
             continue
-        for name in candidate_names:
-            # 尝试 glob 模式匹配（如 01_AI.md）
-            for path in sorted(search_dir.glob(f"*_{name}.md")):
-                if path.is_file():
-                    return path
-            # 尝试在所有 .md 文件中精确匹配标题行 `# {concept_name}`
-            # （避免 "AI" 模糊匹配到 "AIGC"、"AI 应用" 等无关概念文件）
-            import re
-
-            title_pattern = re.compile(rf"^#\s+{re.escape(concept_name.strip())}\s*$")
-            for path in sorted(search_dir.glob("*.md")):
-                if path.is_file():
-                    try:
-                        first_line = path.read_text(encoding="utf-8", errors="ignore").split(
-                            "\n", 1
-                        )[0]
-                        if title_pattern.match(first_line):
-                            return path
-                    except OSError:
-                        continue
-
+        paths = sorted(directory.glob("*.md"))
+        for path in paths:
+            if path.is_file() and re.sub(r"^\d+_", "", path.stem) in candidates:
+                return path
+        for path in paths:
+            # 其他来源的同名概念不可作为此文档的依据。
+            if re.search(r"_SRC-\d+$", path.stem):
+                continue
+            try:
+                with path.open(encoding="utf-8", errors="ignore") as stream:
+                    if title_pattern.match(stream.readline()):
+                        return path
+            except OSError:
+                continue
     return None
+
+
+def promotion_files(
+    workspace: Path, src_id: str, manifest: dict[str, Any], target: str
+) -> list[tuple[Path, Path]]:
+    """预览、执行共用的来源文件和目标目录。缺少摘要时禁止单独晋升概念。"""
+    source = workspace / ("outputs" if target == "wiki" else "wiki")
+    summary = _find_output_file(source / "summaries", src_id, ".md", manifest.get("title", ""))
+    if summary is None:
+        return []
+
+    curated = workspace / "curated" / "promoted"
+    summary_dir = workspace / "wiki/summaries" if target == "wiki" else curated
+    concept_dir = workspace / "wiki/concepts" if target == "wiki" else curated
+    files = [(summary, summary_dir)]
+    compiled = manifest.get("compiled_summary")
+    concepts = compiled.get("concepts") if isinstance(compiled, dict) else None
+    if isinstance(concepts, list):
+        for item in concepts:
+            name = item.get("name") if isinstance(item, dict) else item
+            if not isinstance(name, str) or not name.strip():
+                continue
+            concept = _find_concept_file(source / "concepts", src_id, name)
+            if concept is not None:
+                files.append((concept, concept_dir))
+    return files
+
+
+def _copy_promoted_files(workspace: Path, files: list[tuple[Path, Path]]) -> list[str]:
+    _ensure_dirs(*(directory for _, directory in files))
+    return [f"  {_copy_file(src, directory).relative_to(workspace)}" for src, directory in files]
 
 
 def promote_to_wiki(workspace_path: Path, src_id: str) -> bool:
@@ -167,58 +209,11 @@ def promote_to_wiki(workspace_path: Path, src_id: str) -> bool:
         print(f"错误：{src_id} 缺少 title 字段")
         return False
 
-    wiki_summaries = workspace_path / "wiki" / "summaries"
-    wiki_concepts = workspace_path / "wiki" / "concepts"
-    outputs_summaries = workspace_path / "outputs" / "summaries"
-    outputs_concepts = workspace_path / "outputs" / "concepts"
-
-    _ensure_dirs(wiki_summaries, wiki_concepts)
-
-    promoted_files = []
-
-    # 晋升摘要文件
-    safe_title = sanitize_filename(title, max_length=80)
-    summary_src = _find_output_file(outputs_summaries, src_id, ".md")
-    if summary_src is None:
-        summary_src = outputs_summaries / f"{safe_title}.md"
-
-    if not summary_src.exists():
-        # 尝试使用更宽松的匹配（允许更多特殊字符）
-        import re
-
-        pattern = re.sub(r'[<>:"/\\|?*]', "", title)[:80]
-        summary_src = outputs_summaries / f"{pattern}.md"
-
-    if summary_src.exists():
-        dst = _copy_file(summary_src, wiki_summaries)
-        promoted_files.append(f"  wiki/summaries/{dst.name}")
-    else:
-        # 摘要是最核心产物，缺失应阻断晋升（避免 manifest 标记 promoted 但 wiki/ 无摘要）
-        print(f"错误：未找到摘要文件 outputs/summaries/{safe_title}.md，晋升中止")
+    files = promotion_files(workspace_path, src_id, manifest, "wiki")
+    if not files:
+        print(f"错误：未找到 {src_id} 的编译摘要，晋升中止")
         return False
-
-    # 晋升相关概念文件
-    compiled_summary = manifest.get("compiled_summary")
-    if compiled_summary and isinstance(compiled_summary, dict):
-        concepts = compiled_summary.get("concepts", [])
-        if isinstance(concepts, list):
-            for c in concepts:
-                if isinstance(c, dict):
-                    concept_name = c.get("name", "")
-                elif isinstance(c, str):
-                    concept_name = c
-                else:
-                    continue
-                if not concept_name:
-                    continue
-                concept_src = _find_concept_file(outputs_concepts, src_id, concept_name)
-                if concept_src is not None:
-                    dst = _copy_file(concept_src, wiki_concepts)
-                    promoted_files.append(f"  wiki/concepts/{dst.name}")
-
-    if not promoted_files:
-        print(f"错误：{src_id} 没有找到可晋升的输出文件")
-        return False
+    promoted_files = _copy_promoted_files(workspace_path, files)
 
     # 更新 manifest 状态
     update_manifest_status(
@@ -262,50 +257,11 @@ def promote_to_curated(workspace_path: Path, src_id: str) -> bool:
         return False
 
     title = manifest.get("title", "")
-    curated_dir = workspace_path / "curated" / "promoted"
-    wiki_summaries = workspace_path / "wiki" / "summaries"
-    wiki_concepts = workspace_path / "wiki" / "concepts"
-
-    _ensure_dirs(curated_dir)
-
-    promoted_files = []
-
-    # 复制摘要
-    safe_title = sanitize_filename(title, max_length=80)
-    import re
-
-    pattern = re.sub(r'[<>:"/\\|?*]', "", title)[:80]
-
-    for candidate_name in [f"{safe_title}.md", f"{pattern}.md"]:
-        wiki_summary = wiki_summaries / candidate_name
-        if wiki_summary.exists():
-            dst = _copy_file(wiki_summary, curated_dir)
-            promoted_files.append(f"  curated/promoted/{dst.name}")
-            break
-
-    # 复制相关概念
-    compiled_summary = manifest.get("compiled_summary")
-    if compiled_summary and isinstance(compiled_summary, dict):
-        concepts = compiled_summary.get("concepts", [])
-        if isinstance(concepts, list):
-            for c in concepts:
-                if isinstance(c, dict):
-                    concept_name = c.get("name", "")
-                elif isinstance(c, str):
-                    concept_name = c
-                else:
-                    continue
-                if not concept_name:
-                    continue
-                safe_concept = re.sub(r'[<>:"/\\|?*]', "", concept_name).strip()[:50]
-                concept_src = wiki_concepts / f"{safe_concept}.md"
-                if concept_src.exists():
-                    dst = _copy_file(concept_src, curated_dir)
-                    promoted_files.append(f"  curated/promoted/{dst.name}")
-
-    if not promoted_files:
-        print(f"错误：{src_id} 在 wiki/ 中没有找到可晋升的文件")
+    files = promotion_files(workspace_path, src_id, manifest, "curated")
+    if not files:
+        print(f"错误：未找到 {src_id} 的 Wiki 摘要，晋升中止")
         return False
+    promoted_files = _copy_promoted_files(workspace_path, files)
 
     # 更新 manifest 状态
     update_manifest_status(

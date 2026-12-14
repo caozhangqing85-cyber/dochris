@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { access, mkdtemp, readFile, rm, rmdir, stat, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -534,6 +534,13 @@ async function createFixtureServer() {
           })
           return
         }
+        if (url.pathname === '/api/v1/manifests/manifest-browser-journey/source') {
+          sendJson(response, 200, {
+            id: 'manifest-browser-journey', filename: 'browser-journey.md',
+            text: '核对用的原始文件内容。', sha256: 'a'.repeat(64),
+          })
+          return
+        }
         if (url.pathname === '/api/v1/query/stream') {
           const query = url.searchParams.get('q') ?? ''
           telemetry.startedQueries.push(query)
@@ -548,6 +555,11 @@ async function createFixtureServer() {
             search_sources: ['summary'],
             time_seconds: 0.01,
           }))
+          if (query === '没有相关资料') {
+            response.write(formatSse('retrieval', { concepts: [], summaries: [], vector_results: [] }))
+            response.end(formatSse('done', { final_answer: '未找到相关内容。请尝试其他关键词。' }))
+            return
+          }
           response.write(formatSse('retrieval', {
             concepts: [{
               title: '完整浏览器旅程',
@@ -594,12 +606,18 @@ async function createFixtureServer() {
             return
           }
 
+          if (query === '模型不可用') {
+            response.end(formatSse('done', { final_answer: '生成被跳过', llm_unavailable: true }))
+            return
+          }
           response.write(formatSse('answer_delta', '隔离浏览器完整旅程'))
           response.write(formatSse('answer_delta', '已经通过。'))
           telemetry.completedQueries.push(query)
           response.end(formatSse('done', {
             time_seconds: 0.12,
             trace_id: 'trace-browser-journey',
+            final_answer: '隔离浏览器完整旅程已经通过。 [S1]',
+            citations: [{ ref: 'S1', manifest_id: 'manifest-browser-journey', channel: 'summary', source: 'summary', source_hash: 'a'.repeat(64) }],
             phase_timings: { retrieval: 0.01, generation: 0.08, total: 0.12 },
           }))
           return
@@ -1260,6 +1278,22 @@ async function runFullJourney(client, sessionId, fixtureServer) {
     )
     console.log('✓ Journey: provider timeout surfaced a retryable error and wrote no candidate')
 
+    await setTextareaValue(client, sessionId, '模型不可用')
+    await evaluate(client, sessionId, `[...document.querySelectorAll('button')]
+      .find((item) => item.textContent.trim() === '查询' && !item.disabled).click()`)
+    await waitForExpression(client, sessionId,
+      `document.body.textContent.includes('AI 生成暂不可用')`, 'retrieval-only response')
+    assert.equal(fixtureServer.mutationRequests.length, 2, 'Unavailable model wrote a candidate')
+
+    await setTextareaValue(client, sessionId, '没有相关资料')
+    await evaluate(client, sessionId, `[...document.querySelectorAll('button')]
+      .find((item) => item.textContent.trim() === '查询' && !item.disabled).click()`)
+    await waitForExpression(client, sessionId,
+      `document.body.textContent.includes('没有找到支持这个问题的资料')
+        && !document.querySelector('button[title="收藏此回答"]')
+        && !document.querySelector('.answer-sources')`, 'no results must not be presented as an answer')
+    assert.equal(fixtureServer.mutationRequests.length, 2, 'No evidence wrote a candidate')
+
     const successfulQuery = 'Dochris 完整旅程如何工作？'
     await setTextareaValue(client, sessionId, successfulQuery)
     await evaluate(client, sessionId, `(() => [...document.querySelectorAll('button')]
@@ -1273,7 +1307,14 @@ async function runFullJourney(client, sessionId, fixtureServer) {
       'the streamed answer and contribution receipt',
     )
     assert(fixtureServer.telemetry.completedQueries.includes(successfulQuery))
-    console.log('✓ Journey: streamed answer persisted an isolated review candidate')
+    await waitForExpression(client, sessionId,
+      `document.body.textContent.includes('[S1]') && document.querySelector('.source-reader button')`,
+      'completed answer retains an actionable citation')
+    await evaluate(client, sessionId, `document.querySelector('.source-reader button').click()`)
+    await waitForExpression(client, sessionId,
+      `document.querySelector('.source-reader pre')?.textContent.includes('核对用的原始文件内容。')`,
+      'the source preview matches the cited manifest')
+    console.log('✓ Journey: generation failure did not write, successful answer retained its source')
 
     await navigate(client, sessionId, `${fixtureServer.baseUrl}/candidates`)
     await waitForExpression(
@@ -1317,7 +1358,7 @@ async function runFullJourney(client, sessionId, fixtureServer) {
         'POST /api/v1/candidates/candidate-journey/promote',
       ],
     )
-    assert.deepEqual(fixtureServer.telemetry.startedQueries, [cancelledQuery, timedOutQuery, successfulQuery])
+    assert.deepEqual(fixtureServer.telemetry.startedQueries, [cancelledQuery, timedOutQuery, '模型不可用', '没有相关资料', successfulQuery])
     assert.deepEqual(fixtureServer.telemetry.cancelledQueries, [cancelledQuery])
     assert.deepEqual(fixtureServer.telemetry.timedOutQueries, [timedOutQuery])
     assert.deepEqual(fixtureServer.telemetry.completedQueries, [successfulQuery])
@@ -1425,7 +1466,8 @@ async function runEmptyWorkspaceJourney(client, sessionId, fixtureServer) {
     client,
     sessionId,
     `document.body.textContent.includes('总文件')
-      && document.body.textContent.includes('上传文件')`,
+      && document.body.textContent.includes('上传文件')
+      && document.querySelector('.next-action a[href="/files"]')`,
     'the empty dashboard quick start actions',
   )
 
@@ -2144,8 +2186,104 @@ async function runResponsiveCoverage(client, sessionId, fixtureServer) {
   assert.deepEqual(fixtureServer.mutationRequests, [])
 }
 
+// Run the built client against a real temporary API. Never use a pre-existing service.
+async function runPortfolioJourney(client, sessionId) {
+  const root = path.resolve(SCRIPT_DIR, '../..')
+  const baseUrl = 'http://127.0.0.1:8765'
+  const temp = await mkdtemp(path.join(os.tmpdir(), 'dochris-portfolio-test-'))
+  const server = spawn(process.env.PYTHON || 'python3', ['examples/portfolio_demo.py'], {
+    cwd: root, stdio: ['ignore', 'ignore', 'pipe'],
+    env: { ...process.env, TMPDIR: temp, TEMP: temp, TMP: temp },
+  })
+  let log = ''
+  let startupError
+  server.once('error', error => { startupError = error })
+  server.stderr.on('data', data => { log += data.toString() })
+  const wait = (expression, label) => waitForExpression(client, sessionId, expression, label)
+  const click = selector => evaluate(client, sessionId, `document.querySelector(${JSON.stringify(selector)}).click()`)
+  const clickButton = async name => {
+    const match = `[...document.querySelectorAll('button')].find(b => !b.disabled && b.textContent.trim() === ${JSON.stringify(name)})`
+    await wait(match, name)
+    await evaluate(client, sessionId, `(${match}).click()`)
+  }
+  try {
+    await waitForCondition(() => {
+      if (startupError) throw startupError
+      if (server.exitCode !== null) throw new Error(log || 'Offline API stopped before startup')
+      return log.includes('Uvicorn running on ' + baseUrl)
+    }, 'a new local portfolio server on port 8765')
+    await client.send('Network.enable', {}, sessionId)
+    let sentKey = false
+    client.on('Network.requestWillBeSent', ({ request }, sid) => {
+      if (sid === sessionId && Object.keys(request.headers).some(k => k.toLowerCase() === 'x-api-key')) sentKey = true
+    })
+    await navigate(client, sessionId, baseUrl + '/health')
+    await evaluate(client, sessionId, "localStorage.setItem('dochris_api_key', 'test-only')")
+    await navigate(client, sessionId, baseUrl)
+    await wait(`document.querySelector('meta[name="dochris-demo"][content="offline"]')
+      && document.querySelector('.next-action a[href="/files"]')`, 'an isolated empty workspace')
+    await click('.next-action a')
+    await clickButton('上传文件')
+    await setFileInputFiles(client, sessionId, ['北岸图书馆借阅规则.md', '活动室随手记.md']
+      .map(file => path.join(root, 'examples/portfolio', file)))
+    await wait(`document.body.textContent.includes('成功上传 2 个文件')
+      && document.querySelector('main a[href="/compile"]')`, 'two stored notes')
+    await click('main a[href="/compile"]')
+    const compile = 'button[title="开始编译 2 个待编译文件"]:not(:disabled)'
+    await wait(`document.querySelector(${JSON.stringify(compile)})`, 'an enabled two-document compile action')
+    await click(compile)
+    await wait(`document.body.textContent.includes('2 个成功')
+      && document.querySelector('main a[href="/query"]')`, 'two compiled notes')
+    await click('main a[href="/query"]')
+    await clickButton('图书能续借几次？')
+    await wait(`document.querySelector('.answer-sources')?.textContent.includes('北岸图书馆借阅规则')
+      && document.body.textContent.includes('可以续借一次')`, 'a streamed excerpt tied to the library note')
+    await click('.answer-sources .source-reader button')
+    await wait(`document.querySelector('.source-reader pre mark')?.textContent.includes('延长十四天')
+      && performance.getEntriesByType('resource').some(r => r.name.includes('/source?source_hash='))`,
+    'the original version of the cited document')
+    await navigate(client, sessionId, baseUrl + '/query')
+    await clickButton('活动室周末读书会已经确认了吗？')
+    await wait(`document.querySelector('.answer-sources')?.textContent.includes('活动室随手记')
+      && !document.querySelector('.answer-sources')?.textContent.includes('北岸图书馆')
+      && !document.querySelector('.query-tabs')?.textContent.includes('向量检索')`,
+    'the room note only, with no disabled vector channel')
+    await click('.answer-sources .source-reader button')
+    await wait(`document.querySelector('.source-reader mark')?.textContent.includes('还没有收到场地确认单')`,
+      'the original note confirms the event is still tentative')
+    await click('.answer-sources a[href="/quality"]')
+    await wait(`document.querySelector('.review-list summary')?.textContent.includes('活动室随手记')`, 'the low-scoring note')
+    await click('.review-list summary')
+    await click('.review-list .source-reader button')
+    await wait(`document.querySelector('.review-list pre')?.textContent.includes('还没有收到场地确认单')`, 'the unconfirmed event')
+    await navigate(client, sessionId, baseUrl + '/query')
+    await clickButton('借阅逾期一天罚款多少钱？')
+    await wait(`document.body.textContent.includes('找到了相关资料，但证据不足')
+      && !document.querySelector('.answer-sources')
+      && ![...document.querySelectorAll('main button')].some(b => ['收藏', '导出'].includes(b.textContent.trim()))`,
+    'insufficient evidence without a fabricated answer')
+    await navigate(client, sessionId, baseUrl + '/query')
+    await clickButton('火星气候如何？')
+    await wait(`document.body.textContent.includes('没有找到支持这个问题的资料')`, 'an explicit no-evidence result')
+    assert.equal(await evaluate(client, sessionId, `localStorage.getItem('dochris-query-history')`), null)
+    await navigate(client, sessionId, baseUrl + '/settings')
+    await wait(`document.body.textContent.includes('演示期间不读取或保存密钥')`, 'read-only demo settings')
+    assert.equal(await evaluate(client, sessionId, "localStorage.getItem('dochris_api_key')"), 'test-only')
+    assert.equal(sentKey, false, 'a saved key was sent to the demo API')
+    console.log('✓ Portfolio: real upload → compile → stream → verify original → review → weak evidence → no results')
+  } finally {
+    if (server.pid && server.exitCode === null && !server.signalCode) {
+      const closed = once(server, 'close')
+      server.kill('SIGTERM')
+      const timeout = setTimeout(() => server.kill('SIGKILL'), TEST_TIMEOUT_MS)
+      try { await closed } finally { clearTimeout(timeout) }
+    }
+    // Succeeds only if the server actually removed its own temporary workspace.
+    await rmdir(temp)
+  }
+}
+
 async function runSmokeSuite(fixtureServer) {
-  const { baseUrl, mutationRequests } = fixtureServer
   const chrome = await launchChrome()
   const client = new DevToolsClient(chrome.webSocketUrl)
   const browserExceptions = []
@@ -2156,6 +2294,12 @@ async function runSmokeSuite(fixtureServer) {
       if (eventSessionId === sessionId) browserExceptions.push(event.exceptionDetails?.text ?? 'Unknown exception')
     })
 
+    if (!fixtureServer) {
+      await runPortfolioJourney(client, sessionId)
+      assert.deepEqual(browserExceptions, [])
+      return
+    }
+    const { baseUrl, mutationRequests } = fixtureServer
     await navigate(client, sessionId, `${baseUrl}/files`)
     await waitForExpression(
       client,
@@ -2220,6 +2364,12 @@ async function runSmokeSuite(fixtureServer) {
       `[...document.querySelectorAll('button')].some((item) => item.textContent.includes('重置低质量 (1)'))`,
       'the low-quality reset action',
     )
+    assert.equal(await evaluate(client, sessionId, `(() => {
+      const review = document.querySelector('.review-list details')
+      if (!review || !review.textContent.includes('低质量文档.md')) return false
+      review.querySelector('summary').click()
+      return review.open && review.textContent.includes('核对原文')
+    })()`), true)
     const lowQualityResetEnabled = await evaluate(client, sessionId, `(() => {
       const button = [...document.querySelectorAll('button')].find((item) => item.textContent.includes('重置低质量 (1)'))
       return Boolean(button && !button.disabled)
@@ -2316,10 +2466,10 @@ async function runSmokeSuite(fixtureServer) {
   }
 }
 
-const fixtureServer = await createFixtureServer()
+const fixtureServer = process.argv.includes('--portfolio') ? null : await createFixtureServer()
 try {
   await runSmokeSuite(fixtureServer)
   console.log('Dochris browser smoke gate passed.')
 } finally {
-  await fixtureServer.close()
+  await fixtureServer?.close()
 }

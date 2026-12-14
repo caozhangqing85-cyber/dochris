@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom'
+import SourceReader from '@/components/SourceReader'
 import { useEffect, useState, useCallback, useRef } from 'react'
 import { Search, Upload, FileText, RefreshCw, X, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react'
 import { formatBytes, statusLabel, withMinDelay } from '@/lib/utils'
@@ -12,6 +14,7 @@ const STATUS_COLORS: Record<string, { color: string; bg: string }> = {
   ingested: { color: 'var(--status-info)', bg: 'var(--status-info-bg)' },
   compiling: { color: 'var(--status-warning)', bg: 'var(--status-warning-bg)' },
   compiled: { color: 'var(--status-success)', bg: 'var(--status-success-bg)' },
+  compile_failed: { color: 'var(--status-error)', bg: 'var(--status-error-bg)' },
   failed: { color: 'var(--status-error)', bg: 'var(--status-error-bg)' },
   promoted_to_wiki: { color: 'var(--color-primary)', bg: 'var(--color-primary-bg)' },
   promoted: { color: 'var(--color-primary)', bg: 'var(--color-primary-bg)' },
@@ -81,14 +84,15 @@ export default function FilesPage() {
   }, [loadFiles])
 
   const filtered = files.filter((f) => {
-    if (filter && f.status !== filter) return false
+    const group = f.status === 'compile_failed' ? 'failed' : f.status === 'promoted_to_wiki' ? 'promoted' : f.status
+    if (filter && group !== filter) return false
     if (search && !f.title.toLowerCase().includes(search.toLowerCase())) return false
     return true
   })
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const paged = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE)
-  const failedCount = files.filter((file) => file.status === 'failed').length
+  const failedCount = files.filter((file) => file.status === 'failed' || file.status === 'compile_failed').length
 
   const closeDetails = useCallback(() => {
     setSelected(null)
@@ -190,12 +194,13 @@ export default function FilesPage() {
       const fileList = (e.target as HTMLInputElement).files
       if (fileList?.length) doUpload(fileList)
     }
+    input.value = ''
     input.click()
   }
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault(); setDragOver(false)
-    if (e.dataTransfer.files?.length) doUpload(e.dataTransfer.files)
+    if (!uploading && e.dataTransfer.files?.length) doUpload(e.dataTransfer.files)
   }
 
   const handleSearchChange = (value: string) => {
@@ -241,6 +246,13 @@ export default function FilesPage() {
     <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '100%', margin: '0 auto' }}>
       {pageHeader}
 
+      {files.some(f => f.status === 'ingested') && (
+        <div className="flow-step section-row">
+          <span>待编译 {files.filter(f => f.status === 'ingested').length} 份，完成后可按内容查询。</span>
+          <Link className="workflow-link" to="/compile">前往编译 →</Link>
+        </div>
+      )}
+
       {/* Hidden file input for accessibility */}
       <input ref={fileInputRef} type="file" multiple
         accept=".pdf,.md,.txt,.doc,.docx,.html,.htm,.rst,.epub,.mobi,.azw3,.fb2,.mp3,.m4a,.wav,.flac,.aac,.ogg,.opus,.mp4,.mkv,.avi,.mov,.wmv,.flv,.webm,.jpg,.jpeg,.png,.gif,.bmp,.svg,.webp"
@@ -277,20 +289,20 @@ export default function FilesPage() {
       <div className="search-filter-bar" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', marginBottom: 'var(--space-5)' }}>
         <div style={{ flex: 1, position: 'relative' }}>
           <Search size={15} style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dimmed)' }} />
-          <input style={{
+          <input aria-label="搜索文件名" style={{
             width: '100%', padding: '6px 10px 6px 32px', borderRadius: '4px',
             fontSize: 'var(--text-sm)', border: '1px solid var(--border-default)',
             background: 'var(--bg-input)', color: 'var(--text-primary)', outline: 'none',
             lineHeight: 1.5,
           }} placeholder="搜索文件名..." value={search} onChange={(e) => handleSearchChange(e.target.value)} />
         </div>
-        <select style={{
+        <select aria-label="筛选文件状态" style={{
           padding: '6px 10px', borderRadius: '4px', fontSize: 'var(--text-sm)',
           border: '1px solid var(--border-default)', background: 'var(--bg-input)',
           color: 'var(--text-primary)', outline: 'none', cursor: 'pointer',
         }} value={filter} onChange={(e) => handleFilterChange(e.target.value)}>
           <option value="">全部状态</option>
-          <option value="ingested">已摄入</option>
+          <option value="ingested">待编译</option>
           <option value="compiled">已编译</option>
           <option value="failed">失败</option>
           <option value="promoted">已晋升</option>
@@ -348,9 +360,9 @@ export default function FilesPage() {
                     <td style={{ padding: '8px 16px', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', fontWeight: 400 }}>{formatBytes(f.size_bytes)}</td>
                     <td style={{
                       padding: '8px 16px', fontSize: 'var(--text-sm)', fontWeight: 600,
-                      color: (f.quality_score ?? 0) >= 85 ? 'var(--status-success)' : (f.quality_score ?? 0) >= 60 ? 'var(--status-warning)' : 'var(--status-error)',
+                      color: 'var(--text-secondary)',
                     }}>
-                      {f.quality_score ?? '-'}
+                      {['compiled', 'promoted', 'promoted_to_wiki'].includes(f.status) ? f.quality_score ?? '—' : '—'}
                     </td>
                   </tr>
                 )
@@ -384,7 +396,7 @@ export default function FilesPage() {
             共 {filtered.length} 个文件，第 {page}/{totalPages} 页
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)' }}>
-            <button onClick={() => setPage(Math.max(1, page - 1))} disabled={page <= 1}
+            <button aria-label="上一页" onClick={() => setPage(Math.max(1, page - 1))} disabled={page <= 1}
               style={{ ...btnGhost, opacity: page <= 1 ? 0.3 : 1, padding: '4px 8px' }}>
               <ChevronLeft size={14} />
             </button>
@@ -404,7 +416,7 @@ export default function FilesPage() {
                 </button>
               )
             })}
-            <button onClick={() => setPage(Math.min(totalPages, page + 1))} disabled={page >= totalPages}
+            <button aria-label="下一页" onClick={() => setPage(Math.min(totalPages, page + 1))} disabled={page >= totalPages}
               style={{ ...btnGhost, opacity: page >= totalPages ? 0.3 : 1, padding: '4px 8px' }}>
               <ChevronRight size={14} />
             </button>
@@ -443,7 +455,7 @@ export default function FilesPage() {
             <div>
               {[
                 ['ID', selected.id], ['类型', selected.type], ['状态', statusLabel(selected.status)],
-                ['大小', formatBytes(selected.size_bytes)], ['质量分', String(selected.quality_score ?? '-')],
+                ['大小', formatBytes(selected.size_bytes)], ['质量分', String(['compiled', 'promoted', 'promoted_to_wiki'].includes(selected.status) ? selected.quality_score ?? '—' : '—')],
                 ['路径', selected.file_path],
               ].map(([label, value]) => (
                 <div key={label} style={{
@@ -457,6 +469,7 @@ export default function FilesPage() {
                   }}>{value}</span>
                 </div>
               ))}
+              <SourceReader key={selected.id} id={selected.id} />
               {selected.compiled_summary && (
                 <div style={{ paddingTop: 'var(--space-3)' }}>
                   <div style={{ fontSize: 'var(--text-xs)', marginBottom: 'var(--space-1)', color: 'var(--text-dimmed)', fontWeight: 600 }}>摘要</div>

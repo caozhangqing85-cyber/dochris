@@ -6,7 +6,7 @@ interface PageHeaderProps {
 
 export default function PageHeader({ title, description, actions }: PageHeaderProps) {
   return (
-    <div style={{
+    <div className="page-header-responsive" style={{
       display: 'flex', alignItems: 'flex-start',
       justifyContent: 'space-between',
       marginBottom: 'var(--space-10)',

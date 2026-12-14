@@ -50,6 +50,7 @@ def _to_search_result(
         source=item.get("source", ""),
         file_path=item.get("file_path", ""),
         manifest_id=item.get("manifest_id", item.get("src_id")),
+        source_hash=item.get("source_hash"),
         score=normalized,
         rerank_score=item.get("rerank_score"),
         rank_source="rerank" if item.get("rerank_score") is not None else score_type,
@@ -118,6 +119,7 @@ async def query_knowledge_base(
         unresolved_refs=result.get("unresolved_refs", []),
         warnings=result.get("warnings", []),
         llm_unavailable=bool(result.get("llm_unavailable", False)),
+        abstained=result.get("abstained") is True,
         timings=result.get("timings", {}),
         trace_id=get_current_trace_id(),
     )
@@ -232,6 +234,7 @@ async def query_stream(
                         citations=event.data.get("citations"),
                         unresolved_refs=event.data.get("unresolved_refs"),
                         llm_unavailable=bool(event.data.get("llm_unavailable", False)),
+                        abstained=event.data.get("abstained") is True,
                     )
 
         except asyncio.CancelledError:

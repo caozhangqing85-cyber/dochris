@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react'
 import { Save, RefreshCw, Plug, Loader2, CheckCircle2, XCircle, Tag, AlertTriangle } from 'lucide-react'
 import {
   getApiAccessKey,
+  offlineDemo,
   getConfig,
   updateConfig,
   enrichSchemaFromGraph,
@@ -60,6 +61,7 @@ export default function SettingsPage() {
   }, [])
 
   useEffect(() => {
+    if (offlineDemo) return
     let cancelled = false
     queueMicrotask(() => {
       void loadConfig(() => cancelled)
@@ -84,7 +86,6 @@ export default function SettingsPage() {
       if (form.query_model.trim()) u.query_model = form.query_model.trim()
       u.llm_provider = form.llm_provider; u.temperature = form.temperature
       if (form.vector_store) u.vector_store = form.vector_store
-      if (form.workspace) u.workspace = form.workspace
       await updateConfig(u); setMessage({ type: 'success', text: '配置已保存' })
     } catch (e) { setMessage({ type: 'error', text: describeActionError(e, '保存失败') }) }
     finally { setSaving(false) }
@@ -92,8 +93,10 @@ export default function SettingsPage() {
 
   const handleTest = async () => {
     setTesting(true); setMessage(null)
-    try { await getStatus(); setMessage({ type: 'success', text: '连接成功！' }) }
-    catch (e) { setMessage({ type: 'error', text: describeActionError(e, '连接失败') }) }
+    try {
+      await getStatus()
+      setMessage({ type: 'success', text: '后端 API 可访问，未验证模型服务或模型密钥。' })
+    } catch (e) { setMessage({ type: 'error', text: describeActionError(e, '后端 API 连接失败') }) }
     finally { setTesting(false) }
   }
 
@@ -129,6 +132,7 @@ export default function SettingsPage() {
   // 三态：null=探测中（默认收起，避免对空库用户闪开维护面板）
   const [libraryEmpty, setLibraryEmpty] = useState<boolean | null>(null)
   useEffect(() => {
+    if (offlineDemo) return
     let alive = true
     getStatus()
       .then((s) => {
@@ -220,9 +224,16 @@ export default function SettingsPage() {
     </>
   )
 
+  if (offlineDemo) return (
+    <div className="page-container">
+      <PageHeader title="系统设置" description="离线演示使用临时工作区和本地摘录，已关闭向量检索。" />
+      <p>演示期间不读取或保存密钥。退出后，临时资料和配置将一起清除。</p>
+    </div>
+  )
+
   if (loadError) return (
     <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '1200px', margin: '0 auto' }}>
-      <PageHeader title="系统设置" description="配置 LLM 模型、API 端点和工作区" />
+      <PageHeader title="系统设置" description="配置模型与 API 端点，查看当前工作区" />
       {renderAccessKeyCard()}
       <RequestErrorState error={loadError} onRetry={loadConfig} retrying={loading} />
     </div>
@@ -230,7 +241,7 @@ export default function SettingsPage() {
 
   if (loading && !configLoaded) return (
     <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '1200px', margin: '0 auto' }}>
-      <PageHeader title="系统设置" description="配置 LLM 模型、API 端点和工作区" />
+      <PageHeader title="系统设置" description="配置模型与 API 端点，查看当前工作区" />
       <div style={{ padding: 'var(--space-10)', textAlign: 'center', color: 'var(--text-muted)' }}>
         正在加载配置...
       </div>
@@ -239,7 +250,7 @@ export default function SettingsPage() {
 
   return (
     <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '1200px', margin: '0 auto' }}>
-      <PageHeader title="系统设置" description="配置 LLM 模型、API 端点和工作区" />
+      <PageHeader title="系统设置" description="配置模型与 API 端点，查看当前工作区" />
 
       {renderAccessKeyCard()}
 
@@ -357,22 +368,28 @@ export default function SettingsPage() {
         <div className="settings-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-6)', marginBottom: 'var(--space-6)' }}>
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 'var(--space-3)' }}>
-              <label style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--text-muted)' }}>温度参数</label>
+              <label htmlFor="temperature" style={{ fontSize: 'var(--text-sm)', fontWeight: 500, color: 'var(--text-muted)' }}>温度参数</label>
               <span style={{
                 fontSize: 'var(--text-lg)', fontWeight: 700, color: 'var(--color-primary)',
                 fontVariantNumeric: 'tabular-nums',
               }}>{form.temperature}</span>
             </div>
-            <input type="range" min={0} max={1} step={0.05} value={form.temperature}
+            <input id="temperature" aria-describedby="temperature-hint" type="range" min={0} max={1} step={0.05} value={form.temperature}
               onChange={(e) => setForm({ ...form, temperature: +e.target.value })}
               style={{ width: '100%', accentColor: 'var(--color-primary)', marginTop: 'var(--space-1)' }} />
+            <p id="temperature-hint" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', margin: 'var(--space-2) 0 0' }}>
+              当前仅用于检测编译配置变化，不会改变编译和问答的生成温度。
+            </p>
           </div>
         </div>
         <div>
-          <label style={labelStyle}>工作区路径</label>
-          <input style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
-            placeholder="~/.dochris/knowledge-base"
-            value={form.workspace} onChange={(e) => setForm({ ...form, workspace: e.target.value })} />
+          <label htmlFor="workspace-path" style={labelStyle}>工作区路径（只读）</label>
+          <input id="workspace-path" readOnly aria-describedby="workspace-hint"
+            style={{ ...inputStyle, fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
+            value={form.workspace} />
+          <p id="workspace-hint" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', margin: 'var(--space-2) 0 0' }}>
+            如需切换知识库，请在服务端设置 WORKSPACE 并重启后端，确保查询和写入使用同一目录。
+          </p>
         </div>
       </div>
 
@@ -397,7 +414,7 @@ export default function SettingsPage() {
             background: 'transparent', color: 'var(--text-secondary)', cursor: 'pointer',
             opacity: testing ? 0.5 : 1,
           }}>
-          {testing ? <Loader2 size={14} className="animate-spin" /> : <Plug size={14} />} {testing ? '测试中...' : '测试连接'}
+          {testing ? <Loader2 size={14} className="animate-spin" /> : <Plug size={14} />} {testing ? '测试中...' : '测试后端连接'}
         </button>
         <button onClick={() => { void loadConfig() }} disabled={loading}
           style={{

@@ -13,6 +13,8 @@ import type {
 } from '@/types'
 
 const BASE = '/api/v1'
+// Only the isolated portfolio server injects this marker into the initial HTML.
+export const offlineDemo = typeof document !== 'undefined' && !!document.querySelector('meta[name="dochris-demo"][content="offline"]')
 
 export type ApiErrorCode = 'HTTP' | 'UNAUTHORIZED' | 'FORBIDDEN' | 'OFFLINE' | 'TIMEOUT' | 'ABORTED' | string
 
@@ -36,6 +38,7 @@ interface ErrorDetails {
 const API_KEY_STORAGE_KEY = 'dochris_api_key'
 
 export function getApiAccessKey(): string {
+  if (offlineDemo) return ''
   try {
     return localStorage.getItem(API_KEY_STORAGE_KEY) || ''
   } catch {
@@ -44,6 +47,7 @@ export function getApiAccessKey(): string {
 }
 
 export function setApiAccessKey(value: string): void {
+  if (offlineDemo) return
   try {
     const normalized = value.trim()
     if (normalized) {
@@ -213,6 +217,7 @@ export interface StreamCitation {
   source?: string
   channel?: string
   text_hash?: string
+  source_hash?: string | null
   score?: number
 }
 
@@ -227,6 +232,8 @@ export interface StreamDoneEvent {
   unresolved_refs?: string[]
   /** 生成通道不可用（如未配置 API Key），final_answer 为降级提示而非真实回答 */
   llm_unavailable?: boolean
+  /** Only an explicit signal from the answer provider counts as abstention. */
+  abstained?: boolean
 }
 
 export interface StreamErrorEvent {
@@ -426,6 +433,8 @@ function dispatchEvent(
           phase_timings: phaseTimings,
         }
         // 仅在存在时附加（保持与旧版 payload 的结构兼容）
+        if (parsed?.llm_unavailable !== undefined) done.llm_unavailable = parsed.llm_unavailable
+        if (parsed?.abstained === true) done.abstained = true
         if (parsed?.final_answer !== undefined) done.final_answer = parsed.final_answer
         if (parsed?.citations !== undefined) done.citations = parsed.citations
         if (parsed?.unresolved_refs !== undefined) done.unresolved_refs = parsed.unresolved_refs
@@ -489,7 +498,28 @@ export const searchGraph = (q: string) => request<GraphSearchResult>(`/graph/sea
 
 // ── Manifests ───────────────────────────────────────────
 export async function getManifests(): Promise<ManifestItem[]> {
-  return request<ManifestItem[]>('/manifests')
+  // The API defaults to 100 rows. All consumers filter/paginate the complete set locally.
+  const pageSize = 1000
+  const records = new Map<string, ManifestItem>()
+  for (let offset = 0; ; offset += pageSize) {
+    const page = await request<ManifestItem[]>(`/manifests?limit=${pageSize}&offset=${offset}`)
+    const previousSize = records.size
+    for (const record of page) records.set(record.id, record)
+    if (page.length < pageSize) return [...records.values()]
+    if (previousSize === records.size) throw new ApiError('文件列表分页未前进，请刷新后重试')
+  }
+}
+
+export interface SourcePreview {
+  id: string
+  filename: string
+  text: string
+  sha256: string
+}
+
+export const getSourcePreview = (id: string, signal: AbortSignal, sourceHash?: string | null) => {
+  const version = sourceHash ? `?source_hash=${encodeURIComponent(sourceHash)}` : ''
+  return request<SourcePreview>(`/manifests/${encodeURIComponent(id)}/source${version}`, { signal })
 }
 
 // ── Files ───────────────────────────────────────────────

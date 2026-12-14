@@ -1,6 +1,6 @@
-# 5 分钟快速上手
+# 日常使用指南
 
-> 从零开始，5 分钟内拥有一个可查询的 AI 知识库。
+要在没有模型和密钥的电脑上试用，先看[离线演示](PORTFOLIO.md)。以下步骤用于持久保存资料。使用远端生成服务前，请确认其端点和允许发送的内容。
 
 ## 前置要求
 
@@ -9,9 +9,9 @@
 | Python | 3.11 或更高版本 |
 | Node.js | 22.13+（仅 Web UI；不支持 Node 23） |
 | 内存 | 4GB+（推荐 8GB） |
-| API Key | 一个 LLM API Key（推荐智谱 GLM，也支持 OpenRouter 免费模型） |
+| API Key | 按实际使用的生成服务配置，离线演示不需要 |
 
-## 第一步：安装（1 分钟）
+## 第一步：安装
 
 ### 使用 pip 安装
 
@@ -32,13 +32,6 @@ nvm use
 cd frontend && npm ci && cd ..
 ```
 
-预期输出：
-
-```
-Successfully installed dochris-1.4.0
-✅ 安装完成
-```
-
 ### 使用 PyPI 安装
 
 ```bash
@@ -47,7 +40,7 @@ pip install "dochris[standard]"
 
 > 💡 **提示**：只需 CLI、纯文本解析和关键词检索时使用 `pip install dochris`。`dochris[all]` 安装全部运行时能力，但不包含开发工具；开发环境使用 `dochris[dev,standard]`。React Web UI 的依赖由 `frontend/package.json` 管理。
 
-## 第二步：配置（1 分钟）
+## 第二步：配置
 
 ### 方式 A：交互式初始化（推荐）
 
@@ -82,7 +75,7 @@ kb init
 
 🚀 初始化完成！接下来：
    1. 将文件放入 ~/.dochris/knowledge-base/raw/ 对应子目录
-   2. 运行 kb ingest 扫描文件
+   2. 运行 kb ingest ./examples/portfolio 扫描示例目录
    3. 运行 kb compile 编译知识库
    4. 运行 kb query "关键词" 查询
 ```
@@ -124,7 +117,7 @@ MODEL=glm-5.1
 WORKSPACE=~/.dochris/knowledge-base
 ```
 
-## 第三步：放入你的文件（30 秒）
+## 第三步：放入你的文件
 
 ### 支持的文件格式
 
@@ -137,97 +130,37 @@ WORKSPACE=~/.dochris/knowledge-base
 | 电子书 | `.epub`, `.mobi` | `raw/ebooks/` |
 | 其他 | `.docx`, `.pptx`, `.csv` 等 | `raw/other/` |
 
-### 放入文件
+### 选择资料目录
+
+`kb ingest` 扫描传入的目录。省略路径时使用已配置的 `SOURCE_PATH`。日常使用时建议将原始资料目录和工作区分开。切换工作区需设置 `WORKSPACE` 并重启服务，设置页只显示当前路径。
 
 ```bash
-# 直接复制文件
-cp ~/Downloads/论文合集/*.pdf ~/.dochris/knowledge-base/raw/pdfs/
-cp ~/Music/播客/*.mp3 ~/.dochris/knowledge-base/raw/audio/
-
-# 或创建符号链接（不占用额外空间）
-ln -s ~/Documents/我的笔记.md ~/.dochris/knowledge-base/raw/articles/
-
-# 或指定外部源目录
-echo "SOURCE_PATH=~/Documents/我的资料" >> ~/.dochris/knowledge-base/.env
-```
-
-### 从 Obsidian 同步
-
-如果你的笔记在 Obsidian vault 中：
-
-```bash
-# 配置 Obsidian vault 路径
-echo "OBSIDIAN_VAULT=~/Documents/Obsidian-Sync" >> ~/.dochris/knowledge-base/.env
-
-# 拉取 Obsidian 笔记到知识库
-kb vault seed "所有主题"
-```
-
-预期输出：
-
-```
-📦 从 Obsidian 拉取笔记...
-扫描 vault: ~/Documents/Obsidian-Sync
-找到 42 个匹配笔记
-已创建符号链接: 42 个文件
-✅ 完成
-```
-
-## 第四步：编译知识库（2 分钟）
-
-### 首次编译
-
-```bash
-# 查看系统状态
+kb ingest ./examples/portfolio --dry-run
+kb ingest ./examples/portfolio
 kb status
 ```
 
-预期输出：
+命令行导入可能在 `raw/` 下创建指向源目录的链接。浏览器不会预览工作区外的链接。想在回答里直接核对原文，可以通过「文件管理」上传 Markdown 或纯文本。
 
-```
-📚 Dochris 知识库状态
-════════════════════════════════════════════
-工作区:    ~/.dochris/knowledge-base
-源文件:    25 个
-已编译:    0 个
-待编译:    25 个
-质量达标:  0 个
-════════════════════════════════════════════
-```
+### 从 Obsidian 导入
+
+配置好笔记库后，用关键词限定导入范围。先用合成内容验证工作区。
 
 ```bash
-# 摄入文件（扫描并创建 manifest）
-kb ingest
+kb vault seed "阅读笔记" --limit 5
+kb vault list
 ```
 
-预期输出：
+`--limit` 控制实际新增的笔记数量，默认最多 5 篇。已有相同内容会跳过。
 
-```
-📥 Phase 1: 摄入文件
-扫描 raw/ 目录...
-发现 25 个文件
-创建 manifest: SRC-0001 ~ SRC-0025
-去重: 0 个重复文件
-✅ 摄入完成: 25 个文件
-```
+## 第四步：编译知识库
 
 ```bash
-# 编译（LLM 提取结构化内容）
-kb compile 10          # 先编译前 10 个试试
+kb compile --limit 10
+kb status
 ```
 
-预期输出：
-
-```
-⚙️ Phase 2: 编译文档
-────────────────────────────────────────
-编译 SRC-0001 论文-注意力机制.pdf ... ✓ (质量: 92)
-编译 SRC-0002 播客-AI趋势.mp3 ............. ✓ (质量: 88)
-编译 SRC-0003 读书笔记-原则.md ............. ✓ (质量: 95)
-...
-────────────────────────────────────────
-✅ 编译完成: 10/10 成功, 0 失败
-```
+编译会将资料交给配置的生成服务。若编译失败，先核对模型地址、文件解析结果和失败详情。Web 编译历史中的「重试」只处理原批次中仍符合条件的文件。
 
 ### 提高编译速度
 
@@ -249,7 +182,7 @@ kb status
 kb quality --report
 ```
 
-## 第五步：开始查询（30 秒）
+## 第五步：开始查询
 
 ### CLI 查询
 
@@ -258,7 +191,7 @@ kb quality --report
 kb query "注意力机制在 Transformer 中的作用"
 
 # 查看详细输出
-kb query "费曼学习法" --verbose
+kb --verbose query "图书能续借几次？"
 
 # 限制返回数量
 kb query "机器学习优化方法" --top-k 5
@@ -332,11 +265,11 @@ curl --get http://127.0.0.1:8000/api/v1/query \
 # 查看质量报告
 kb quality --report
 
+# 单篇质量检查
+kb quality --src-id SRC-0001
+
 # 晋升高质量内容到 wiki 层（质量分 ≥ 85）
 kb promote SRC-0001 --to wiki
-
-# 批量晋升
-kb promote --batch --min-score 85 --to wiki
 
 # 推送到 Obsidian
 kb promote SRC-0001 --to obsidian
@@ -362,10 +295,10 @@ kb graph export -o graph.json
 kb vault seed "AI 相关"
 
 # 推送高质量内容到 Obsidian
-kb vault push
+kb vault promote SRC-0001
 
 # 查看同步状态
-kb vault status
+kb vault list
 ```
 
 ### Docker 部署
@@ -407,15 +340,11 @@ export OPENAI_API_KEY="your_openrouter_key"
 
 **Q: 质量评分总是很低**
 
-重试编译通常能获得更高分数：
+打开「质量监控」的「需要核对」，比较原文、摘要和检查意见。确认原始资料完整后，再决定是否重置。批量重置前请核对弹窗中的文件数。
 
 ```bash
-# 重新编译指定文件
-kb compile --src-id SRC-0001 --force
-
-# 批量重新编译低分文件
-kb quality --report    # 查看低分文件
-kb compile --min-score 60 --force
+kb quality --report
+kb quality --src-id SRC-0001
 ```
 
 ### 内存不足

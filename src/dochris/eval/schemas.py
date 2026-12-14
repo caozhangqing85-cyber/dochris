@@ -40,6 +40,9 @@ class RAGEvalSample:
     metadata: dict[str, Any] = field(default_factory=dict)
     """额外元数据"""
 
+    expected_abstention: bool = False
+    """明确要求拒答。缺少来源标注或参考答案不代表应当拒答。"""
+
 
 @dataclass(frozen=True)
 class QueryEvidence:
@@ -93,6 +96,9 @@ class RAGEvalResult:
     failures: list[str] = field(default_factory=list)
     """失败归因（如 'retrieval_miss: SRC-0003 未命中'）"""
 
+    expected_source_ids: list[str] = field(default_factory=list)
+    """评分时的期望来源，便于在报告中与实际命中逐项核对。"""
+
 
 @dataclass
 class RAGEvalReport:
@@ -111,22 +117,13 @@ class RAGEvalReport:
     """逐条评估结果"""
 
     summary: dict[str, float] = field(default_factory=dict)
-    """汇总指标均值（avg_recall@k, avg_precision@k, avg_mrr, avg_ndcg）"""
+    """汇总指标，包括各项均值、实际分母及失败样本数。"""
 
     config: dict[str, Any] = field(default_factory=dict)
     """评估配置快照（reranker_enabled, candidate_k 等）"""
 
     def compute_summary(self) -> None:
-        """从 results 计算 summary 均值。"""
-        if not self.results:
-            return
+        """用执行器相同的口径重新汇总，避免保留上次的统计项。"""
+        from dochris.eval.rag_metrics import aggregate_metrics
 
-        # 收集所有指标
-        all_metrics: dict[str, list[float]] = {}
-        for r in self.results:
-            for key, value in r.metrics.items():
-                all_metrics.setdefault(key, []).append(value)
-
-        # 计算均值
-        for key, values in all_metrics.items():
-            self.summary[f"avg_{key}"] = round(sum(values) / len(values), 4)
+        self.summary = aggregate_metrics(self.results)

@@ -80,32 +80,27 @@ def check_pollution(workspace_path: Path) -> dict:
     wiki_summaries = workspace_path / "wiki" / "summaries"
     wiki_concepts = workspace_path / "wiki" / "concepts"
 
-    # 收集所有已 promote 的文件名（通过 manifest）
-    manifests = get_all_manifests(workspace_path)
-    # 同时记录每个 title 对应的合法文件名模式（支持任意位数的 _N 重名后缀）
-    promoted_title_patterns: list[re.Pattern[str]] = []
-    promoted_concept_names: set[str] = set()
+    from dochris.promote import concept_stems, summary_stems
 
-    for m in manifests:
-        if m["status"] in ("promoted_to_wiki", "promoted"):
-            title = m.get("title", "")
-            safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title)[:80]
-            # 匹配 {title}.md 或 {title}_N.md（N 为任意数字，覆盖 promote 的重名冲突）
-            escaped = re.escape(safe_title)
-            promoted_title_patterns.append(re.compile(rf"^{escaped}(_\d+)?\.md$"))
+    # 只认可已晋升来源的编号与历史标题，不能放行任意 SRC-*.md。
+    promoted_summaries: set[str] = set()
+    promoted_concepts: set[str] = set()
+    for manifest in get_all_manifests(workspace_path):
+        if manifest["status"] not in ("promoted_to_wiki", "promoted"):
+            continue
+        src_id = manifest.get("id", "")
+        promoted_summaries.update(summary_stems(src_id, manifest.get("title", "")))
+        compiled = manifest.get("compiled_summary")
+        concepts = compiled.get("concepts") if isinstance(compiled, dict) else None
+        if isinstance(concepts, list):
+            for item in concepts:
+                name = item.get("name") if isinstance(item, dict) else item
+                if isinstance(name, str) and name.strip():
+                    promoted_concepts.update(concept_stems(src_id, name))
 
-            compiled_summary = m.get("compiled_summary")
-            if compiled_summary and isinstance(compiled_summary, dict):
-                concepts = compiled_summary.get("concepts", [])
-                if isinstance(concepts, list):
-                    for c in concepts:
-                        name = c.get("name", "") if isinstance(c, dict) else c
-                        if name:
-                            safe_c = re.sub(r'[<>:"/\\|?*]', "", str(name)).strip()[:50]
-                            promoted_concept_names.add(f"{safe_c}.md")
-
-    def _is_promoted_summary(filename: str) -> bool:
-        return any(p.match(filename) for p in promoted_title_patterns)
+    def _is_promoted_summary(stem: str) -> bool:
+        # _copy_file 遇到不同内容的同名摘要会追加 _N。
+        return stem in promoted_summaries or re.sub(r"_\d+$", "", stem) in promoted_summaries
 
     # 扫描 wiki/ 中的文件
     polluted_files = []
@@ -114,13 +109,16 @@ def check_pollution(workspace_path: Path) -> dict:
 
     if wiki_summaries.exists():
         for f in wiki_summaries.glob("*.md"):
-            if not _is_promoted_summary(f.name):
+            if not _is_promoted_summary(f.stem):
                 polluted_files.append(f)
                 orphan_summaries.append(f)
 
     if wiki_concepts.exists():
         for f in wiki_concepts.glob("*.md"):
-            if f.name not in promoted_concept_names:
+            if (
+                f.stem not in promoted_concepts
+                and re.sub(r"^\d+_", "", f.stem) not in promoted_concepts
+            ):
                 polluted_files.append(f)
                 orphan_concepts.append(f)
 

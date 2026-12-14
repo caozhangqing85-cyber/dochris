@@ -6,24 +6,61 @@
     from dochris.eval.runner import RAGEvaluator
     from dochris.eval.datasets import load_dataset
 
-    samples = load_dataset("eval/rag_golden.jsonl")
+    samples = load_dataset("eval/rag_golden.jsonl", strict=True)
     evaluator = RAGEvaluator()
     report = await evaluator.evaluate_dataset(samples)
     evaluator.save_report(report, "reports/rag-eval-20260610.json")
+    # 仅供本地复核。详细报告包含完整答案和证据原文，请勿直接公开。
+    evaluator.save_report_markdown(report, "reports/review.md", include_details=True)
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from dochris.core.error_sanitizer import error_summary, sanitize_error_text
 from dochris.eval.rag_metrics import aggregate_metrics, evaluate_sample
 from dochris.eval.schemas import QueryEvidence, RAGEvalReport, RAGEvalResult, RAGEvalSample
 
 logger = logging.getLogger(__name__)
+
+
+def _export_config(report: RAGEvalReport) -> dict[str, Any]:
+    return {key: value for key, value in report.config.items() if key != "workspace"}
+
+
+def _export_result(result: RAGEvalResult, include_details: bool) -> dict[str, Any]:
+    answer = sanitize_error_text(result.answer)
+    row: dict[str, Any] = {
+        "sample_id": result.sample_id,
+        "question": sanitize_error_text(result.question),
+        "answer": answer if include_details else answer[:200],
+        "answer_truncated": not include_details and len(answer) > 200,
+        "metrics": result.metrics,
+        "failures": [sanitize_error_text(reason) for reason in result.failures],
+        "expected_source_ids": result.expected_source_ids,
+        "retrieved_source_ids": [e.manifest_id for e in result.evidence],
+        "evidence_count": len(result.evidence),
+    }
+    if include_details:
+        row["evidence"] = [
+            {
+                "ref": f"S{index}",
+                "manifest_id": e.manifest_id,
+                "source": sanitize_error_text(e.source),
+                "channel": e.channel,
+                "rank": e.rank,
+                "score": e.score,
+                "text": sanitize_error_text(e.text),
+            }
+            for index, e in enumerate(result.evidence, 1)
+        ]
+    return row
 
 
 class RAGEvaluator:
@@ -72,22 +109,48 @@ class RAGEvaluator:
                 rerank=self.rerank,
             )
         except Exception as e:
-            logger.warning("样本 %s 查询失败: %s", sample.id, e)
+            message = error_summary(e)
+            logger.warning("样本 %s 查询失败: %s", sample.id, message)
             return RAGEvalResult(
                 sample_id=sample.id,
                 question=sample.question,
                 answer="",
                 evidence=[],
                 metrics={},
-                failures=[f"query_error: {e}"],
+                failures=[f"query_error: {message}"],
+                expected_source_ids=list(sample.expected_source_ids),
             )
 
         # 将检索结果转为 QueryEvidence
         evidence = self._extract_evidence(result)
 
         # 计算检索指标 + 生成质量指标
-        answer = result.get("answer", "") or ""
+        answer = "" if result.get("llm_unavailable") else (result.get("answer") or "").strip()
         eval_result = evaluate_sample(sample, evidence, k=self.k, answer=answer)
+        if result.get("llm_unavailable"):
+            eval_result.failures.append("llm_unavailable: 模型不可用，仅评估检索")
+        if result.get("unresolved_refs"):
+            eval_result.failures.append("invalid_citation: " + ", ".join(result["unresolved_refs"]))
+
+        if self.mode in ("combined", "all"):
+            # 无检索结果时不会调用生成器。有候选时，必须由本次管线明确拒答。
+            expected = sample.expected_abstention is True
+            declined = result.get("abstained") is True
+            intentional = (
+                expected and declined and bool(evidence) and not answer and not eval_result.failures
+            )
+            if (
+                not answer
+                and (evidence or declined)
+                and not intentional
+                and not result.get("llm_unavailable")
+            ):
+                eval_result.failures.append("empty_answer: 未返回回答且不满足主动拒答条件")
+            if expected:
+                if answer:
+                    eval_result.failures.append("unexpected_answer: 预期拒答，却返回了回答")
+                eval_result.metrics["intentional_abstention"] = float(intentional)
+                eval_result.metrics["correct_abstention"] = float(not eval_result.failures)
         return eval_result
 
     async def evaluate_dataset(
@@ -118,12 +181,18 @@ class RAGEvaluator:
 
         # 汇总
         summary = aggregate_metrics(results)
+        # 按评分实际使用的输入计算指纹，避免将题数相同的不同数据集误作同一基线。
+        inputs = [
+            (s.id, s.question, s.expected_source_ids, s.ground_truth, s.expected_abstention)
+            for s in samples
+        ]
         config = {
             "k": self.k,
             "rerank": self.rerank,
             "mode": self.mode,
             "concurrency": self.concurrency,
             "sample_count": len(samples),
+            "dataset_sha256": hashlib.sha256(json.dumps(inputs).encode()).hexdigest(),
             **self._environment_metadata(),
         }
 
@@ -180,64 +249,42 @@ class RAGEvaluator:
 
         将 concepts、summaries、vector_results 转为统一的 QueryEvidence 列表。
         """
+        from dochris.phases.query_engine import summary_evidence_text
+
         evidence: list[QueryEvidence] = []
-        # 每个通道独立从 1 计数 rank，保证通道内排名语义正确
-        # （MRR/NDCG 指标依赖 rank，跨通道累加会人为放大通道间差距）
-
-        # Concepts
-        rank = 0
-        for item in query_result.get("concepts", []):
-            rank += 1
-            evidence.append(
-                QueryEvidence(
-                    text=item.get("definition", item.get("content", "")),
-                    source=item.get("source", ""),
-                    manifest_id=item.get("manifest_id"),
-                    score=item.get("score", 0.0),
-                    rank=rank,
-                    channel="keyword",
+        # 按 build_answer_context 的引用顺序排列，同时保留通道内的原始名次。
+        for group in ("concepts", "summaries", "vector_results"):
+            for rank, item in enumerate(query_result.get(group, []), 1):
+                if group == "summaries":
+                    text = summary_evidence_text(item)
+                elif group == "concepts":
+                    text = item.get("definition") or item.get("explanation") or item.get("content")
+                else:
+                    text = item.get("text") or item.get("definition") or item.get("content")
+                    text = (text or "")[:300]
+                evidence.append(
+                    QueryEvidence(
+                        text=text or "",
+                        source=item.get("source") or "",
+                        manifest_id=item.get("manifest_id"),
+                        score=item.get("score", 0.0),
+                        rank=rank,
+                        channel="vector" if group == "vector_results" else "keyword",
+                    )
                 )
-            )
-
-        # Summaries
-        rank = 0
-        for item in query_result.get("summaries", []):
-            rank += 1
-            evidence.append(
-                QueryEvidence(
-                    text=item.get("content", item.get("text", "")),
-                    source=item.get("source", ""),
-                    manifest_id=item.get("manifest_id"),
-                    score=item.get("score", 0.0),
-                    rank=rank,
-                    channel="keyword",
-                )
-            )
-
-        # Vector results
-        rank = 0
-        for item in query_result.get("vector_results", []):
-            rank += 1
-            evidence.append(
-                QueryEvidence(
-                    text=item.get("text", ""),
-                    source=item.get("source", ""),
-                    manifest_id=item.get("manifest_id"),
-                    score=item.get("score", 0.0),
-                    rank=rank,
-                    channel="vector",
-                )
-            )
 
         return evidence
 
     @staticmethod
-    def save_report(report: RAGEvalReport, path: str | Path) -> None:
+    def save_report(
+        report: RAGEvalReport, path: str | Path, *, include_details: bool = False
+    ) -> None:
         """将评估报告保存为 JSON 文件。
 
         Args:
             report: 评估报告
             path: 输出路径
+            include_details: 导出完整答案与证据正文。默认保留 200 字预览和来源编号。
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -247,18 +294,8 @@ class RAGEvaluator:
             "timestamp": report.timestamp,
             "sample_count": report.sample_count,
             "summary": report.summary,
-            "config": report.config,
-            "results": [
-                {
-                    "sample_id": r.sample_id,
-                    "question": r.question,
-                    "answer": r.answer[:200] if r.answer else "",
-                    "metrics": r.metrics,
-                    "failures": r.failures,
-                    "evidence_count": len(r.evidence),
-                }
-                for r in report.results
-            ],
+            "config": _export_config(report),
+            "results": [_export_result(r, include_details) for r in report.results],
         }
 
         with open(path, "w", encoding="utf-8") as f:
@@ -267,27 +304,33 @@ class RAGEvaluator:
         logger.info("评估报告已保存: %s", path)
 
     @staticmethod
-    def save_report_markdown(report: RAGEvalReport, path: str | Path) -> None:
+    def save_report_markdown(
+        report: RAGEvalReport, path: str | Path, *, include_details: bool = False
+    ) -> None:
         """将评估报告保存为 Markdown 文件。
 
         Args:
             report: 评估报告
             path: 输出路径
+            include_details: 导出全部样本及完整答案、证据正文，仅供本地复核。
         """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
 
+        errors = int(report.summary.get("query_error_count", 0))
+        rate = report.summary.get("query_error_rate", 0)
         lines = [
             "# RAG 评估报告",
             "",
             f"- **数据集**: {report.dataset}",
             f"- **时间**: {report.timestamp}",
             f"- **样本数**: {report.sample_count}",
+            f"- **查询异常**: {errors}/{report.sample_count} ({rate:.2%})",
             "",
             "## 配置",
             "",
         ]
-        for key, value in report.config.items():
+        for key, value in _export_config(report).items():
             lines.append(f"- {key}: {value}")
 
         lines.extend(
@@ -295,28 +338,49 @@ class RAGEvaluator:
                 "",
                 "## 汇总指标",
                 "",
-                "| 指标 | 值 |",
-                "|------|-----|",
+                "均值只统计实际获得该项评分的样本。未评分的样本不计为零分。",
+                "",
+                "| 指标 | 均值 | 评分样本数 |",
+                "|------|-----:|-----------:|",
             ]
         )
         for key, value in report.summary.items():
-            lines.append(f"| {key} | {value:.4f} |")
+            if key.startswith("avg_"):
+                count = report.summary.get("count_" + key[4:], "—")
+                lines.append(f"| {key} | {value:.4f} | {count} |")
 
         # 失败样本
         failed = [r for r in report.results if r.failures]
-        if failed:
+        lines.extend(["", f"## 失败样本 ({len(failed)})", ""])
+        for key, value in report.summary.items():
+            if key.endswith("_count") and value:
+                lines.append(f"- {key[:-6]}: {value}")
+
+        if include_details:
+            lines.extend(["", "## 逐题复核", ""])
+        elif len(failed) > 10:
+            lines.extend(["", "下列仅展示前 10 条，全部失败原因见 JSON 报告。"])
+
+        for r in report.results if include_details else failed[:10]:
+            row = _export_result(r, include_details)
             lines.extend(
                 [
                     "",
-                    f"## 失败样本 ({len(failed)})",
+                    f"### {row['sample_id']}: {row['question']}",
                     "",
+                    f"- 指标: {row['metrics']}",
+                    f"- 预期来源: {row['expected_source_ids']}",
+                    f"- 实际来源（按顺序）: {row['retrieved_source_ids']}",
                 ]
             )
-            for r in failed[:10]:
-                lines.append(f"### {r.sample_id}: {r.question}")
-                lines.append(f"- 指标: {r.metrics}")
-                lines.append(f"- 失败: {', '.join(r.failures)}")
-                lines.append("")
+            if row["failures"]:
+                lines.append(f"- 失败: {', '.join(row['failures'])}")
+            if include_details:
+                lines.extend(["", "回答", ""])
+                lines.extend("    " + line for line in row["answer"].splitlines())
+                for e in row["evidence"]:
+                    lines.extend(["", f"[{e['ref']}] {e['manifest_id']} · {e['source']}", ""])
+                    lines.extend("    " + line for line in e["text"].splitlines())
 
         with open(path, "w", encoding="utf-8") as f:
             f.write("\n".join(lines))

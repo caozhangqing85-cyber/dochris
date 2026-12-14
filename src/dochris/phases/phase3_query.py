@@ -86,6 +86,8 @@ def _candidate_to_concept_dict(c: RetrievalCandidate) -> dict[str, Any]:
         "definition": c.text,
         "name": c.metadata.get("name", ""),
         "title": c.metadata.get("title", ""),
+        "file_path": c.metadata.get("file_path", ""),
+        "source_hash": c.metadata.get("source_hash"),
         "source": c.source,
         "manifest_id": c.manifest_id,
         "score": c.rerank_score if c.rerank_score is not None else c.normalized_score,
@@ -97,6 +99,8 @@ def _candidate_to_summary_dict(c: RetrievalCandidate) -> dict[str, Any]:
     return {
         "content": c.text,
         "title": c.metadata.get("title", ""),
+        "file_path": c.metadata.get("file_path", ""),
+        "source_hash": c.metadata.get("source_hash"),
         "source": c.source,
         "manifest_id": c.manifest_id,
         "score": c.rerank_score if c.rerank_score is not None else c.normalized_score,
@@ -107,6 +111,7 @@ def _candidate_to_vector_dict(c: RetrievalCandidate) -> dict[str, Any]:
     """将 RetrievalCandidate 转回向量搜索结果的 dict 格式。"""
     return {
         "text": c.text,
+        "source_hash": c.metadata.get("source_hash"),
         "source": c.source,
         "manifest_id": c.manifest_id,
         "score": c.rerank_score if c.rerank_score is not None else c.raw_score,

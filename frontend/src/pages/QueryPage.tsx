@@ -1,26 +1,30 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
   Search, Loader2, Brain, Sparkles, Database, FileText,
   BookmarkPlus, BookmarkCheck, ChevronDown,
   MessageSquare, Tag, Zap, ToggleLeft, ToggleRight,
   X, History, Star, Download, AlertTriangle,
 } from 'lucide-react'
-import { queryKnowledge, queryKnowledgeStream, contributeQueryResult, getManifests, ApiError } from '@/lib/api'
+import { queryKnowledge, queryKnowledgeStream, contributeQueryResult, getManifests, ApiError, offlineDemo } from '@/lib/api'
 import type { ContributionMeta, PhaseTimings, StreamErrorEvent } from '@/lib/api'
 import type { QueryResponse, ManifestItem, SearchResult, VectorResult } from '@/types'
+import AnswerSources from '@/components/AnswerSources'
+import SourceReader from '@/components/SourceReader'
+import RequestErrorState from '@/components/ui/RequestErrorState'
+import { classifyRequestError, type RequestErrorInfo } from '@/lib/errors'
 import ErrorBoundary from '@/components/ui/ErrorBoundary'
 import StreamingMarkdown from '@/components/StreamingMarkdown'
 
 // ── 常量 ──────────────────────────────────────────────
 
-const MODES = [
-  { value: 'combined', label: '综合', icon: Sparkles, desc: 'AI 回答 + 概念 + 摘要 + 向量' },
+const MODES = ([
+  { value: 'combined', label: '综合', icon: Sparkles, desc: offlineDemo ? '从匹配内容中摘录原文' : 'AI 回答 + 概念 + 摘要 + 向量' },
   { value: 'concept', label: '概念', icon: Tag, desc: '在提取的概念中搜索' },
   { value: 'summary', label: '摘要', icon: FileText, desc: '在编译摘要中搜索' },
   { value: 'vector', label: '向量', icon: Database, desc: '语义相似度检索' },
   { value: 'all', label: '全量', icon: Search, desc: '搜索全部数据源' },
-] as const
+] as const).filter(option => !offlineDemo || (option.value !== 'vector' && option.value !== 'all'))
 
 const HISTORY_KEY = 'dochris-query-history'
 const FAVORITES_KEY = 'dochris-query-favorites'
@@ -145,21 +149,31 @@ interface FavoriteEntry {
 }
 
 function loadHistory(): HistoryEntry[] {
-  try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]') }
+  try {
+    const items = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]')
+    return Array.isArray(items) ? items.filter(item => typeof item?.query === 'string') : []
+  }
   catch { return [] }
 }
 
 function saveHistory(entries: HistoryEntry[]) {
-  localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, MAX_HISTORY)))
+  if (offlineDemo) return
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(entries.slice(0, MAX_HISTORY))) }
+  catch { /* Query results still work in a restricted browser. */ }
 }
 
 function loadFavorites(): FavoriteEntry[] {
-  try { return JSON.parse(localStorage.getItem(FAVORITES_KEY) || '[]') }
+  try {
+    const items = JSON.parse(localStorage.getItem(FAVORITES_KEY) || '[]')
+    return Array.isArray(items) ? items.filter(item => typeof item?.query === 'string' && typeof item.answer === 'string') : []
+  }
   catch { return [] }
 }
 
 function saveFavorites(entries: FavoriteEntry[]) {
-  localStorage.setItem(FAVORITES_KEY, JSON.stringify(entries))
+  if (offlineDemo) return
+  try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(entries)) }
+  catch { /* Keep the in-memory list available. */ }
 }
 
 // ── Quick Questions ───────────────────────────────────
@@ -179,7 +193,7 @@ function generateQuickQuestions(files: ManifestItem[]): string[] {
   const conceptArr = Array.from(concepts).slice(0, 5)
   if (conceptArr.length > 0) {
     questions.push(`${conceptArr[0]}的核心原理是什么？`)
-    questions.push(`${conceptArr.slice(0, 2).join('与')}有什么关系？`)
+    if (conceptArr.length > 1) questions.push(`${conceptArr.slice(0, 2).join('与')}有什么关系？`)
   }
   if (files.length > 0) {
     questions.push('知识库中覆盖了哪些主要主题？')
@@ -217,10 +231,10 @@ function highlightText(text: string, query: string): React.ReactNode {
 function SourceBadge({ source }: { source: string }) {
   const config: Record<string, { color: string; bg: string; label: string }> = {
     wiki: { color: 'var(--color-primary)', bg: 'var(--color-primary-bg)', label: 'Wiki' },
-    outputs: { color: 'var(--status-success)', bg: 'var(--status-success-bg)', label: 'Outputs' },
-    vector: { color: 'var(--status-info)', bg: 'var(--status-info-bg)', label: 'Vector' },
-    concept: { color: 'var(--status-success)', bg: 'var(--status-success-bg)', label: 'Concept' },
-    summary: { color: '#7c3aed', bg: 'rgba(124,58,237,0.08)', label: 'Summary' },
+    outputs: { color: 'var(--status-success)', bg: 'var(--status-success-bg)', label: '编译结果' },
+    vector: { color: 'var(--status-info)', bg: 'var(--status-info-bg)', label: '向量' },
+    concept: { color: 'var(--status-success)', bg: 'var(--status-success-bg)', label: '概念' },
+    summary: { color: '#7c3aed', bg: 'rgba(124,58,237,0.08)', label: '摘要' },
   }
   const c = config[source] || { color: 'var(--text-dimmed)', bg: 'var(--bg-elevated)', label: source }
   return (
@@ -254,7 +268,7 @@ function ResultCard({ result, query }: { result: SearchResult | VectorResult; qu
             <span style={{
               fontSize: 'var(--text-xs)', fontWeight: 600,
               color: score >= 0.8 ? 'var(--status-success)' : score >= 0.5 ? 'var(--status-info)' : 'var(--text-dimmed)',
-            }}>{Math.round(Math.min(100, Math.max(0, score)) * 100)}%</span>
+            }}>{Math.round(Math.min(1, Math.max(0, score)) * 100)}%</span>
           )}
         </div>
       </div>
@@ -265,6 +279,7 @@ function ResultCard({ result, query }: { result: SearchResult | VectorResult; qu
       }}>
         {highlightText(result.content?.slice(0, 300) || '', query)}
       </p>
+      {result.manifest_id && <SourceReader key={result.manifest_id} id={result.manifest_id} sourceHash={result.source_hash} />}
       {result.file_path && (
         <div style={{ marginTop: 'var(--space-2)', fontSize: '10px', color: 'var(--text-dimmed)', fontWeight: 400, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {result.file_path}
@@ -295,6 +310,8 @@ export default function QueryPage() {
   const [error, setError] = useState('')
   const [queryError, setQueryError] = useState<QueryErrorView | null>(null)
   const [files, setFiles] = useState<ManifestItem[]>([])
+  const [fileError, setFileError] = useState<RequestErrorInfo | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [filesLoaded, setFilesLoaded] = useState(false)
   const [elapsed, setElapsed] = useState(0)
   const [contributionReceipt, setContributionReceipt] = useState<ContributionMeta | null>(null)
@@ -305,8 +322,8 @@ export default function QueryPage() {
   // UI state
   const [activeTab, setActiveTab] = useState<ResultTab>('answer')
   const [showHistory, setShowHistory] = useState(false)
-  const [history, setHistory] = useState<HistoryEntry[]>(loadHistory())
-  const [favorites, setFavorites] = useState<FavoriteEntry[]>(loadFavorites())
+  const [history, setHistory] = useState<HistoryEntry[]>(() => offlineDemo ? [] : loadHistory())
+  const [favorites, setFavorites] = useState<FavoriteEntry[]>(() => offlineDemo ? [] : loadFavorites())
   const [showModeDropdown, setShowModeDropdown] = useState(false)
   const [focusedModeIndex, setFocusedModeIndex] = useState(0)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -320,13 +337,21 @@ export default function QueryPage() {
       try {
         const nextFiles = await getManifests()
         if (!cancelled) setFiles(nextFiles)
-      } catch { /* */ }
+      } catch (e) {
+        if (!cancelled) setFileError(classifyRequestError(e))
+      }
       finally {
         if (!cancelled) setFilesLoaded(true)
       }
     }
     void loadInitialFiles()
     return () => { cancelled = true }
+  }, [attempt])
+
+  useEffect(() => () => {
+    requestSeqRef.current += 1
+    abortRef.current?.abort()
+    abortRef.current = null
   }, [])
 
   // filter 包进 useMemo（compiledFiles 每次渲染新引用会破坏下游 memo）
@@ -334,12 +359,17 @@ export default function QueryPage() {
     () => files.filter(f => f.status === 'compiled' || f.status === 'promoted' || f.status === 'promoted_to_wiki'),
     [files]
   )
-  const availabilityText = !filesLoaded
+  const availabilityText = fileError ? '无法读取文档列表' : !filesLoaded
     ? '正在读取可查询文档…'
     : compiledFiles.length > 0
       ? `${compiledFiles.length} 个已编译文档可查询`
       : '暂无已编译文档，请先前往文件编译页'
-  const quickQuestions = useMemo(() => generateQuickQuestions(compiledFiles), [compiledFiles])
+  const quickQuestions = useMemo(() => {
+    if (!offlineDemo || !compiledFiles.some(f => f.title.includes('北岸图书馆'))) return generateQuickQuestions(compiledFiles)
+    const questions = ['图书能续借几次？']
+    if (compiledFiles.some(f => f.title.includes('活动室随手记'))) questions.push('活动室周末读书会已经确认了吗？')
+    return [...questions, '借阅逾期一天罚款多少钱？', '火星气候如何？']
+  }, [compiledFiles])
   const phaseTimingItems = useMemo(
     () => Object.entries(phaseTimings ?? {})
       .filter(([, value]) => Number.isFinite(value))
@@ -427,17 +457,19 @@ export default function QueryPage() {
   }, [])
 
   const persistContribution = useCallback(async (queryResult: QueryResponse) => {
-    if (!contribute || !queryResult.answer) return
+    if (!contribute || !queryResult.answer || queryResult.llm_unavailable || queryResult.unresolved_refs?.length) return
+    const seq = requestSeqRef.current
     try {
       const receipt = await contributeQueryResult(queryResult)
-      setContributionReceipt(receipt)
+      if (seq === requestSeqRef.current) setContributionReceipt(receipt)
     } catch (nextError) {
       const message = nextError instanceof Error ? nextError.message : String(nextError)
-      setError(`回答已生成，但贡献写入失败：${message}`)
+      if (seq === requestSeqRef.current) setError(`回答已生成，但贡献写入失败：${message}`)
     }
   }, [contribute])
 
   const handleCancelQuery = useCallback(() => {
+    requestSeqRef.current += 1
     abortRef.current?.abort()
     abortRef.current = null
     setCancellable(false)
@@ -452,13 +484,33 @@ export default function QueryPage() {
 
   const handleQuery = useCallback(async (q?: string, overrideMode?: string) => {
     const queryText = q || query
-    if (!queryText.trim()) return
+    if (!queryText.trim() || !compiledFiles.length) return
     const useMode = overrideMode || mode
     requestSeqRef.current += 1
     const seq = requestSeqRef.current
     const isCurrent = () => seq === requestSeqRef.current
     setLoading(true); setError(''); setQueryError(null); setResult(null); setElapsed(0); setContributionReceipt(null); setPhaseTimings(null); setDegradationNotice(null); setCancellable(false); setActiveTab('answer')
-    if (!q) setQuery(queryText)
+    const recordAnswer = (res: QueryResponse) => {
+      if (!isCurrent()) return
+      const empty = !res.summaries.length && !res.concepts.length && !res.vector_results.length && !res.citations?.length
+      if (empty && !res.llm_unavailable) {
+        setResult({ ...res, answer: null })
+        setActiveTab('answer')
+        return
+      }
+      setResult(res)
+      const askedForAnswer = res.mode === 'combined' || res.mode === 'all'
+      setActiveTab(res.answer || askedForAnswer ? 'answer' : res.summaries.length ? 'documents' : res.concepts.length ? 'concepts' : res.vector_results.length ? 'vector' : 'answer')
+      if (res.warnings?.length) setDegradationNotice(res.warnings.join(' · '))
+      if (res.llm_unavailable || (askedForAnswer && !res.answer)) return
+      void persistContribution(res)
+      const entry = { query: queryText, mode: useMode, timestamp: Date.now(), answerPreview: res.answer?.slice(0, 80) || '' }
+      setHistory(prev => {
+        const next = [entry, ...prev.filter(h => h.query !== queryText || h.mode !== useMode)].slice(0, MAX_HISTORY)
+        saveHistory(next)
+        return next
+      })
+    }
     const start = Date.now()
 
     // combined/all 模式优先使用流式查询，不可用时降级到传统查询
@@ -523,28 +575,21 @@ export default function QueryPage() {
                   answer: finalAnswer,
                   time_seconds: finalTime || elapsedSec,
                   llm_unavailable: done?.llm_unavailable ?? false,
+                  abstained: done?.abstained,
                   citations: (done?.citations ?? []).map(c => ({
                     ref: c.ref,
                     manifest_id: c.manifest_id ?? null,
                     source: c.source ?? '',
                     channel: c.channel ?? '',
                     text_hash: c.text_hash ?? '',
+                    source_hash: c.source_hash,
                     score: c.score ?? 0,
                   })),
                   unresolved_refs: done?.unresolved_refs ?? [],
                 }
-                setResult(finalRes)
-                void persistContribution(finalRes)
-                const entry: HistoryEntry = {
-                  query: queryText, mode: useMode, timestamp: Date.now(),
-                  answerPreview: finalAnswer.slice(0, 80),
-                }
-                // 函数式更新：避免依赖 history 闭包（防快速连查时旧闭包覆盖新历史）
-                setHistory(prev => {
-                  const newHistory = [entry, ...prev.filter(h => h.query !== queryText)].slice(0, MAX_HISTORY)
-                  saveHistory(newHistory)
-                  return newHistory
-                })
+                recordAnswer(finalRes)
+              } else {
+                showQueryError(new ApiError('流式响应缺少查询信息，请重试。'))
               }
               setLoading(false)
               setCancellable(false)
@@ -553,6 +598,7 @@ export default function QueryPage() {
             onError: (error, detail) => {
               if (!isActiveRequest()) return
               if (detail?.phase_timings) setPhaseTimings(detail.phase_timings)
+              setResult(null)
               showQueryError(new ApiError(error, { code: detail ? streamErrorCodeToApiCode(detail) : 'HTTP' }))
               setLoading(false)
               setCancellable(false)
@@ -560,67 +606,36 @@ export default function QueryPage() {
             },
           },
         })
+        return
       } catch (e) {
         const wasCurrentRequest = ctrl !== null && abortRef.current === ctrl
-        // stream 端点不可用（404），自动降级到传统查询
-        if ((e as Error).message === 'STREAM_NOT_AVAILABLE') {
-          if (wasCurrentRequest) {
-            setCancellable(false)
-            abortRef.current = null
-          }
-          try {
-            const res = await queryKnowledge(queryText, useMode, topK, rerank)
-            if (!isCurrent()) return
-            const elapsedSec = (Date.now() - start) / 1000
-            setElapsed(Math.round(elapsedSec * 10) / 10)
-            setResult(res)
-            await persistContribution(res)
-            const entry: HistoryEntry = {
-              query: queryText, mode: useMode, timestamp: Date.now(),
-              answerPreview: res.answer?.slice(0, 80) || '',
-            }
-            setHistory(prev => {
-              const newHistory = [entry, ...prev.filter(h => h.query !== queryText)].slice(0, MAX_HISTORY)
-              saveHistory(newHistory)
-              return newHistory
-            })
-          } catch (fallbackErr) { showQueryError(fallbackErr) }
-          finally { setLoading(false); setCancellable(false) }
-        } else {
-          if (e instanceof ApiError && e.code === 'ABORTED') return
+        if (!wasCurrentRequest || !isCurrent()) return
+        abortRef.current = null
+        setCancellable(false)
+        setResult(null)
+        if ((e as Error).message !== 'STREAM_NOT_AVAILABLE') {
           showQueryError(e)
           setLoading(false)
-          setCancellable(false)
-          if (wasCurrentRequest) abortRef.current = null
+          return
         }
+        // Older servers without SSE use the same read-only JSON path as explicit search modes.
+        setDegradationNotice('流式查询不可用，已切换至普通查询。')
       }
     } else {
       abortRef.current?.abort()
       abortRef.current = null
-      setCancellable(false)
-      // 非 combined 模式使用传统查询
-      const seq = ++requestSeqRef.current
-      const isCurrent = () => seq === requestSeqRef.current
-      try {
-        const res = await queryKnowledge(queryText, useMode, topK, rerank)
-        if (!isCurrent()) return
-        const elapsedSec = (Date.now() - start) / 1000
-        setElapsed(Math.round(elapsedSec * 10) / 10)
-        setResult(res)
-        await persistContribution(res)
-        const entry: HistoryEntry = {
-          query: queryText, mode: useMode, timestamp: Date.now(),
-          answerPreview: res.answer?.slice(0, 80) || '',
-        }
-        setHistory(prev => {
-          const newHistory = [entry, ...prev.filter(h => h.query !== queryText)].slice(0, MAX_HISTORY)
-          saveHistory(newHistory)
-          return newHistory
-        })
-      } catch (e) { showQueryError(e) }
-      finally { setLoading(false) }
     }
-  }, [query, mode, topK, rerank, loading, showQueryError, persistContribution])
+    try {
+      const res = await queryKnowledge(queryText, useMode, topK, rerank)
+      if (!isCurrent()) return
+      setElapsed(Math.round((Date.now() - start) / 100) / 10)
+      recordAnswer(res)
+    } catch (e) {
+      if (isCurrent()) showQueryError(e)
+    } finally {
+      if (isCurrent()) setLoading(false)
+    }
+  }, [query, mode, topK, rerank, compiledFiles.length, showQueryError, persistContribution])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -655,6 +670,14 @@ export default function QueryPage() {
       '',
       result.answer,
     ]
+    if (result.citations?.length) {
+      lines.push('', '## 引用来源', '')
+      for (const citation of result.citations) {
+        const file = files.find(item => item.id === citation.manifest_id)
+        lines.push(`- [${citation.ref}] ${file?.title || '未关联原文'} · ${citation.manifest_id || '—'} · ${citation.channel}`)
+      }
+    }
+    if (result.unresolved_refs?.length) lines.push('', '未匹配来源 ' + result.unresolved_refs.join('、'))
     if (result.concepts?.length) {
       lines.push('', '## 相关概念', '')
       result.concepts.forEach(c => {
@@ -677,7 +700,7 @@ export default function QueryPage() {
   }
 
   const tabCounts = useMemo(() => ({
-    answer: result?.answer ? 1 : 0,
+    answer: result?.answer && !result.llm_unavailable ? 1 : 0,
     documents: result?.summaries?.length || 0,
     concepts: result?.concepts?.length || 0,
     vector: result?.vector_results?.length || 0,
@@ -689,7 +712,7 @@ export default function QueryPage() {
 
   return (
     <ErrorBoundary fallback={<div style={{ padding: '24px', textAlign: 'center', color: 'var(--status-error)' }}>页面渲染出错，请刷新</div>}>
-      <div className="page-container" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '100%', margin: '0 auto' }}>
+      <div className="page-container query-workspace" style={{ padding: 'var(--space-12) var(--space-10)', maxWidth: '100%', margin: '0 auto' }}>
 
         {/* ── Header ── */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-5)' }}>
@@ -799,6 +822,7 @@ export default function QueryPage() {
             ref={textareaRef}
             aria-label="查询知识库"
             aria-describedby="query-availability-status"
+            maxLength={500}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
@@ -871,7 +895,7 @@ export default function QueryPage() {
               </div>
 
               {/* Contribute toggle */}
-              <button onClick={() => setContribute(!contribute)} title="Query-as-Contribution：将回答写回知识库"
+              <button aria-pressed={contribute} onClick={() => setContribute(!contribute)} title="Query-as-Contribution：将回答写回知识库"
                 style={{
                   padding: '4px 10px', borderRadius: '4px', fontSize: 'var(--text-xs)', fontWeight: 500,
                   border: '1px solid', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px',
@@ -884,7 +908,7 @@ export default function QueryPage() {
               </button>
 
               {/* Reranker toggle */}
-              <button onClick={() => setRerank(!rerank)} title="启用 Reranker 重排序（CrossEncoder 精排）"
+              {!offlineDemo && <button aria-pressed={rerank} onClick={() => setRerank(!rerank)} title="启用 Reranker 重排序（CrossEncoder 精排）"
                 style={{
                   padding: '4px 10px', borderRadius: '4px', fontSize: 'var(--text-xs)', fontWeight: 500,
                   border: '1px solid', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px',
@@ -894,7 +918,7 @@ export default function QueryPage() {
                 }}>
                 {rerank ? <ToggleRight size={14} /> : <ToggleLeft size={14} />}
                 重排序
-              </button>
+              </button>}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
@@ -963,7 +987,7 @@ export default function QueryPage() {
               <Loader2 size={48} className="animate-spin" style={{ color: 'var(--color-primary)', position: 'absolute', inset: 0 }} />
               <Brain size={20} style={{ color: 'var(--color-primary)', position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)' }} />
             </div>
-            <p style={{ fontSize: 'var(--text-base)', color: 'var(--text-primary)', fontWeight: 600, margin: 0 }}>AI 正在检索知识库并生成回答...</p>
+            <p style={{ fontSize: 'var(--text-base)', color: 'var(--text-primary)', fontWeight: 600, margin: 0 }}>{offlineDemo ? '正在检索资料…' : 'AI 正在检索知识库并生成回答...'}</p>
             <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-dimmed)', marginTop: 'var(--space-1)' }}>使用 {currentModeConfig.label} 模式检索中</p>
             {cancellable && (
               <button onClick={handleCancelQuery}
@@ -979,111 +1003,22 @@ export default function QueryPage() {
             )}
           </div>
         )}
-        {/* Streaming: result 正在逐步接收 */}
         {loading && result && (
-          <>
-            {/* Result header (reuse existing result header with streaming indicator) */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-3)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-dimmed)' }}>
-                  搜索 "<span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>{result.query}</span>"
-                </span>
-                <span style={{ fontSize: 'var(--text-xs)', padding: '2px 8px', borderRadius: 'var(--radius-full)', background: 'var(--color-primary-bg)', color: 'var(--color-primary)', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
-                  <Loader2 size={10} className="animate-spin" /> 生成中...
-                </span>
-                {result.search_sources?.length > 0 && (
-                  <div style={{ display: 'flex', gap: '2px' }}>
-                    {result.search_sources.map(s => <SourceBadge key={s} source={s} />)}
-                  </div>
-                )}
-              </div>
+          <div className="stream-panel">
+            <div className="section-row">
+              <span role="status">{result.answer ? '正在生成回答…' : '正在核对检索结果…'}</span>
+              {cancellable && <button type="button" className="workflow-link" onClick={handleCancelQuery}>取消</button>}
             </div>
-            {/* Tab bar */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)', marginBottom: 'var(--space-4)', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 'var(--space-2)' }}>
-              {([
-                { key: 'answer' as ResultTab, label: 'AI 回答', count: result.answer ? 1 : 0, icon: Sparkles },
-                { key: 'documents' as ResultTab, label: '相关文档', count: result.summaries?.length || 0, icon: FileText },
-                { key: 'concepts' as ResultTab, label: '概念匹配', count: result.concepts?.length || 0, icon: Tag },
-                { key: 'vector' as ResultTab, label: '向量检索', count: result.vector_results?.length || 0, icon: Database },
-              ]).map((tab) => (
-                <button key={tab.key} onClick={() => setActiveTab(tab.key)}
-                  style={{
-                    padding: '4px 12px', borderRadius: '4px', fontSize: 'var(--text-sm)', fontWeight: 500,
-                    border: 'none', cursor: 'pointer',
-                    display: 'flex', alignItems: 'center', gap: '4px',
-                    background: activeTab === tab.key ? 'var(--color-primary-bg)' : 'transparent',
-                    color: activeTab === tab.key ? 'var(--color-primary)' : 'var(--text-dimmed)',
-                  }}>
-                  <tab.icon size={12} /> {tab.label}
-                  <span style={{
-                    fontSize: '10px', padding: '0 5px', borderRadius: 'var(--radius-full)',
-                    background: activeTab === tab.key ? 'var(--color-primary)' : 'var(--bg-elevated)',
-                    color: activeTab === tab.key ? 'var(--bg-card)' : 'var(--text-dimmed)',
-                    fontWeight: 600, lineHeight: '16px',
-                  }}>{tab.count}</span>
-                </button>
-              ))}
-            </div>
-            {/* Tab content */}
-            {activeTab === 'answer' && result.answer && (
-              <div style={{
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)',
-                border: '1px solid var(--border-default)', background: 'var(--bg-card)',
-              }}>
-                <StreamingMarkdown content={result.answer} streaming={loading} />
-                {(result.citations?.length || result.unresolved_refs?.length) ? (
-                  <div style={{
-                    marginTop: 'var(--space-4)', paddingTop: 'var(--space-3)',
-                    borderTop: '1px solid var(--border-subtle)',
-                  }}>
-                    <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--text-dimmed)', marginBottom: 'var(--space-1)' }}>
-                      引用来源
-                    </div>
-                    <ul style={{ margin: 0, paddingInlineStart: '18px', fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-                      {(result.citations ?? []).map(c => (
-                        <li key={c.ref} style={{ wordBreak: 'break-word' }}>
-                          <span style={{ fontWeight: 600 }}>[{c.ref}]</span>
-                          {' '}{c.manifest_id || c.source || '未知来源'}
-                          {' · '}{c.channel}
-                        </li>
-                      ))}
-                      {(result.unresolved_refs ?? []).length > 0 && (
-                        <li style={{ color: 'var(--status-warning)' }}>
-                          未匹配来源：{(result.unresolved_refs ?? []).join('、')}
-                        </li>
-                      )}
-                    </ul>
-                  </div>
-                ) : null}
-              </div>
-            )}
-            {activeTab === 'documents' && result.summaries && result.summaries.length > 0 && (
-              <div style={{
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)',
-                border: '1px solid var(--border-default)', background: 'var(--bg-card)',
-              }}>
-                {result.summaries.map(r => <ResultCard key={r.source} result={r} query={result.query} />)}
-              </div>
-            )}
-            {activeTab === 'concepts' && result.concepts && result.concepts.length > 0 && (
-              <div style={{
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)',
-                border: '1px solid var(--border-default)', background: 'var(--bg-card)',
-              }}>
-                {result.concepts.map(c => <ResultCard key={c.source} result={c} query={result.query} />)}
-              </div>
-            )}
-            {activeTab === 'vector' && result.vector_results && result.vector_results.length > 0 && (
-              <div style={{
-                borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)',
-                border: '1px solid var(--border-default)', background: 'var(--bg-card)',
-              }}>
-                {result.vector_results.map((r, i) => <ResultCard key={i} result={r} query={result.query} />)}
-              </div>
-            )}
-          </>
+            <StreamingMarkdown content={result.answer || ''} streaming />
+          </div>
         )}
 
+        {fileError && <RequestErrorState error={fileError} onRetry={() => {
+          setFileError(null)
+          setFilesLoaded(false)
+          setAttempt(value => value + 1)
+        }} />}
+        {error && !queryError && <p className="review-warning" role="alert">{error}</p>}
         {/* ── Error ── */}
         {queryError && (
           <div style={{
@@ -1134,15 +1069,15 @@ export default function QueryPage() {
         {result && !loading && (
           <>
             {/* Result header */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-3)' }}>
+            <div className="query-summary" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--space-3)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-dimmed)' }}>
                   搜索 "<span style={{ color: 'var(--text-primary)', fontWeight: 500 }}>{result.query}</span>"
                 </span>
                 <span style={{ fontSize: 'var(--text-xs)', padding: '2px 8px', borderRadius: 'var(--radius-full)', background: 'var(--color-primary-bg)', color: 'var(--color-primary)', fontWeight: 600 }}>
-                  {elapsed}s
+                  {elapsed < 0.1 ? '< 0.1' : elapsed}s
                 </span>
-                {phaseTimingItems.length > 0 && (
+                {!offlineDemo && phaseTimingItems.length > 0 && (
                   <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)', fontWeight: 600 }}>阶段耗时</span>
                     {phaseTimingItems.map(item => (
@@ -1158,7 +1093,7 @@ export default function QueryPage() {
                   </div>
                 )}
               </div>
-              {result.answer && (
+              {result.answer && !result.llm_unavailable && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
                   <button onClick={exportMarkdown} title="导出为 Markdown 文件"
                     style={{
@@ -1182,14 +1117,14 @@ export default function QueryPage() {
             </div>
 
             {/* Tab bar */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)', marginBottom: 'var(--space-4)', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 'var(--space-2)' }}>
+            <div className="query-tabs" style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-1)', marginBottom: 'var(--space-4)', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 'var(--space-2)' }}>
               {([
-                { key: 'answer' as ResultTab, label: 'AI 回答', count: tabCounts.answer, icon: Sparkles },
+                { key: 'answer' as ResultTab, label: offlineDemo ? '检索摘录' : 'AI 回答', count: tabCounts.answer, icon: Sparkles },
                 { key: 'documents' as ResultTab, label: '相关文档', count: tabCounts.documents, icon: FileText },
                 { key: 'concepts' as ResultTab, label: '概念匹配', count: tabCounts.concepts, icon: Tag },
                 { key: 'vector' as ResultTab, label: '向量检索', count: tabCounts.vector, icon: Database },
-              ]).map((tab) => (
-                <button key={tab.key} onClick={() => setActiveTab(tab.key)}
+              ]).filter(tab => !offlineDemo || tab.key !== 'vector').map((tab) => (
+                <button key={tab.key} aria-pressed={activeTab === tab.key} onClick={() => setActiveTab(tab.key)}
                   style={{
                     padding: '4px 12px', borderRadius: '4px', fontSize: 'var(--text-sm)', fontWeight: 500,
                     border: 'none', cursor: 'pointer',
@@ -1226,7 +1161,7 @@ export default function QueryPage() {
                     </div>
                     <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)', margin: 0, lineHeight: 'var(--leading-relaxed)' }}>
                       未检索到可用的生成通道（通常是未配置 LLM API 密钥）。检索功能正常，
-                      下方"相关文档 / 概念匹配 / 向量检索"标签仍可查看。
+                      可在上方「相关文档」「概念匹配」或「向量检索」查看结果。
                     </p>
                     <div>
                       <button onClick={() => navigate('/settings')} style={{
@@ -1244,20 +1179,28 @@ export default function QueryPage() {
                     border: '1px solid var(--border-default)', background: 'var(--bg-card)',
                   }}>
                     <StreamingMarkdown content={result.answer} streaming={false} />
-                    {result.search_sources?.length > 0 && (
-                      <div style={{ marginTop: 'var(--space-4)', padding: 'var(--space-3)', background: 'var(--bg-elevated)', borderRadius: '4px' }}>
-                        <div style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--text-dimmed)', marginBottom: 'var(--space-2)' }}>引用来源</div>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-1)' }}>
-                          {result.search_sources.map(s => <SourceBadge key={s} source={s} />)}
-                        </div>
-                      </div>
-                    )}
+                    <AnswerSources result={result} files={compiledFiles} />
                   </div>
                 )
               ) : (
                 <div style={{ textAlign: 'center', padding: 'var(--space-8)', color: 'var(--text-dimmed)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--border-subtle)' }}>
-                  <p style={{ fontSize: 'var(--text-sm)', margin: 0 }}>该查询模式未生成 AI 回答</p>
-                  <p style={{ fontSize: 'var(--text-xs)', marginTop: 'var(--space-1)' }}>试试切换到"综合"模式</p>
+                  {tabCounts.documents + tabCounts.concepts + tabCounts.vector === 0 ? (
+                    <>
+                      <h2>没有找到支持这个问题的资料</h2>
+                      <p>试试原文里的关键词，或添加包含答案的笔记。</p>
+                      <Link className="workflow-link" to="/files">添加资料 →</Link>
+                    </>
+                  ) : result.abstained === true ? (
+                    <>
+                      <h2>找到了相关资料，但证据不足</h2>
+                      <p>可以在上方查看检索结果，或补充能直接回答问题的资料。</p>
+                      <Link className="workflow-link" to="/files">添加资料 →</Link>
+                    </>
+                  ) : result.mode === 'combined' || result.mode === 'all' ? (
+                    <p>生成服务没有返回回答。请重试，或在上方查看检索结果。</p>
+                  ) : (
+                    <p>当前模式只检索资料。切换到综合模式后可以提问。</p>
+                  )}
                 </div>
               )
             )}
@@ -1292,6 +1235,7 @@ export default function QueryPage() {
                           {c.content}
                         </p>
                       )}
+                      {c.manifest_id && <SourceReader key={c.manifest_id} id={c.manifest_id} sourceHash={c.source_hash} />}
                       {c.source && <div style={{ marginTop: '4px' }}><SourceBadge source={c.source} /></div>}
                     </div>
                   ))}
@@ -1322,11 +1266,12 @@ export default function QueryPage() {
             <p style={{ fontSize: 'var(--text-sm)', margin: 'var(--space-1) 0 0' }}>支持自然语言提问或关键词搜索</p>
           </div>
         )}
-        {!result && !error && !loading && compiledFiles.length === 0 && (
+        {filesLoaded && !fileError && !result && !error && !loading && compiledFiles.length === 0 && (
           <div style={{ textAlign: 'center', padding: 'var(--space-10)', color: 'var(--text-dimmed)' }}>
             <Database size={32} style={{ marginBottom: 'var(--space-3)' }} />
-            <p style={{ fontSize: 'var(--text-base)', color: 'var(--text-muted)', fontWeight: 500, margin: 0 }}>知识库为空</p>
-            <p style={{ fontSize: 'var(--text-sm)', margin: 'var(--space-1) 0 0' }}>请先上传文件并编译后再查询</p>
+            <p style={{ fontSize: 'var(--text-base)', color: 'var(--text-muted)', fontWeight: 500, margin: 0 }}>{files.length ? '还没有可查询的文档' : '知识库为空'}</p>
+            <p style={{ fontSize: 'var(--text-sm)', margin: 'var(--space-1) 0 0' }}>{files.length ? '把已上传的资料编译成可检索的摘要。' : '请先上传文件并编译后再查询'}</p>
+            <Link className="workflow-link" to={files.length ? '/compile' : '/files'}>{files.length ? '前往编译' : '上传第一份资料'}</Link>
           </div>
         )}
       </div>

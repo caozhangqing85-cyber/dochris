@@ -63,22 +63,27 @@ async def get_config() -> ConfigResponse:
 async def update_config(body: ConfigUpdateRequest) -> ConfigResponse:
     """更新配置到 .env 文件
 
-    SEC-03：受保护部署（配置了 DOCHRIS_API_KEY 且未显式放行）禁止在运行时
-    修改 workspace 根目录，避免通过 API 把数据/配置写入任意路径。
+    工作区路径只可在启动时指定。查询目录及编译任务仓库的生命周期长于
+    Settings 缓存，运行中切换会导致读写落入不同的知识库。
     """
     from dochris.api.audit import workspace_rewrite_allowed
     from dochris.settings.config import reset_settings
 
-    if body.workspace and not workspace_rewrite_allowed():
+    settings = get_settings()
+    if body.workspace and Path(body.workspace) != settings.workspace:
+        if not workspace_rewrite_allowed():
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "当前安全模式禁止修改工作区。即使启用 DOCHRIS_ALLOW_WORKSPACE_REWRITE，"
+                    "仍需指定新的 WORKSPACE 并重启后端。"
+                ),
+            )
         raise HTTPException(
-            status_code=403,
-            detail=(
-                "当前安全模式禁止修改 workspace。"
-                "如确需运行时修改，请设置环境变量 DOCHRIS_ALLOW_WORKSPACE_REWRITE=true。"
-            ),
+            status_code=409,
+            detail="运行中的服务无法切换工作区。请指定新的 WORKSPACE 并重启后端。",
         )
 
-    settings = get_settings()
     updates: dict[str, str] = {}
 
     if body.api_base:
@@ -95,13 +100,10 @@ async def update_config(body: ConfigUpdateRequest) -> ConfigResponse:
         updates["VECTOR_STORE"] = body.vector_store
     if body.temperature is not None:
         updates["LLM_TEMPERATURE"] = str(body.temperature)
-    if body.workspace:
-        ws = str(Path(body.workspace).expanduser())
-        updates["WORKSPACE"] = ws
-        try:
-            Path(ws).mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            logger.warning(f"无法创建工作区目录 {ws}: {e}")
+    if not updates:
+        return await get_config()
+    if any("\0" in value or value.splitlines() != [value] for value in updates.values()):
+        raise HTTPException(status_code=422, detail="配置值必须为单行文本")
 
     # 更新环境变量
     for key, value in updates.items():
@@ -109,8 +111,7 @@ async def update_config(body: ConfigUpdateRequest) -> ConfigResponse:
 
     # 写入 .env
     try:
-        workspace = Path(body.workspace).expanduser() if body.workspace else settings.workspace
-        env_path = workspace / ".env"
+        env_path = settings.workspace / ".env"
         env_path.parent.mkdir(parents=True, exist_ok=True)
         _write_env(env_path, updates)
     except OSError as e:

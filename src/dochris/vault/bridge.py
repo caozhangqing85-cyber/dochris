@@ -172,7 +172,7 @@ def _search_obsidian_notes(topic: str) -> list[dict]:
 # ============================================================
 
 
-def seed_from_obsidian(workspace_path: Path, topic: str) -> list[dict]:
+def seed_from_obsidian(workspace_path: Path, topic: str, *, limit: int | None = None) -> list[dict]:
     """从 Obsidian 主库拉取相关笔记到 raw/inbox/
 
     流程：
@@ -184,10 +184,13 @@ def seed_from_obsidian(workspace_path: Path, topic: str) -> list[dict]:
     Args:
         workspace_path: 工作区路径
         topic: 搜索关键词
+        limit: 最多新增的笔记数，省略时不设上限
 
     Returns:
         操作结果列表
     """
+    if limit is not None and limit < 1:
+        raise ValueError("limit 必须是正整数")
     workspace_path = Path(workspace_path)
     inbox_dir = workspace_path / "raw" / "inbox"
     inbox_dir.mkdir(parents=True, exist_ok=True)
@@ -197,11 +200,9 @@ def seed_from_obsidian(workspace_path: Path, topic: str) -> list[dict]:
         logger.info(f"未找到与 '{topic}' 相关的 Obsidian 笔记")
         return []
 
-    logger.info(f"找到 {len(notes)} 个相关笔记:")
-    for n in notes:
-        logger.info(f"  [{n['match_type']}] {n['rel_path']}")
+    logger.info(f"找到 {len(notes)} 个相关笔记")
 
-    seeded = []
+    seeded: list[dict] = []
     # 循环外预加载已有 content_hash 集合（避免每个笔记全量扫描 manifest，O(n²)→O(n)）
     existing_hashes = {
         m.get("content_hash")
@@ -210,6 +211,8 @@ def seed_from_obsidian(workspace_path: Path, topic: str) -> list[dict]:
     }
 
     for note in notes:
+        if limit is not None and len(seeded) >= limit:
+            break
         src_path = note["path"]
         title = note["title"]
 
@@ -250,6 +253,7 @@ def seed_from_obsidian(workspace_path: Path, topic: str) -> list[dict]:
             size_bytes=size_bytes,
             tags=["obsidian", "seed", topic],
         )
+        existing_hashes.add(content_hash)
         seeded.append(
             {
                 "src_id": manifest["id"],
@@ -310,22 +314,15 @@ def promote_to_obsidian(workspace_path: Path, src_id: str) -> bool:
         logger.error(f"{src_id} 缺少 title 字段")
         return False
 
-    # 查找源文件（优先 curated/promoted/，其次 wiki/summaries/）
-    safe_title = re.sub(r'[<>:"/\\|?*]', "", title)[:80]
+    from dochris.core.utils import sanitize_filename
+    from dochris.promote import _find_output_file
 
+    # 未经过精选时，不要误用上次编译留下的同名精选稿。
     source_file = None
-    for candidate_dir in [
-        workspace_path / "curated" / "promoted",
-        workspace_path / "wiki" / "summaries",
-    ]:
-        if candidate_dir.exists():
-            for candidate_name in [f"{safe_title}.md"]:
-                f = candidate_dir / candidate_name
-                if f.exists():
-                    source_file = f
-                    break
-            if source_file:
-                break
+    if manifest["status"] == "promoted":
+        source_file = _find_output_file(workspace_path / "curated/promoted", src_id, ".md", title)
+    if source_file is None:
+        source_file = _find_output_file(workspace_path / "wiki/summaries", src_id, ".md", title)
 
     if source_file is None:
         logger.error(f"未找到 {src_id} 的产物文件")
@@ -346,13 +343,18 @@ def promote_to_obsidian(workspace_path: Path, src_id: str) -> bool:
         logger.error(f"Obsidian 主库不存在或未配置: {obsidian_vault}")
         return False
 
-    obsidian_target = obsidian_vault / "06-知识库" / source_file.name
+    # 库内文件以 ID 区分，导出到 Obsidian 时保留用户可读的标题。
+    stem = source_file.stem
+    if stem == src_id:
+        stem = sanitize_filename(title, max_length=80)
+        if stem.lower().endswith(".md"):
+            stem = stem[:-3]
+    obsidian_target = obsidian_vault / "06-知识库" / f"{stem}.md"
     obsidian_target.parent.mkdir(parents=True, exist_ok=True)
 
     # 处理重名（限制最大重试，避免只读 mount 等场景下无限循环）
     counter = 1
     max_retries = 100
-    stem = source_file.stem
     while obsidian_target.exists():
         obsidian_target = obsidian_vault / "06-知识库" / f"{stem}_{counter}.md"
         counter += 1

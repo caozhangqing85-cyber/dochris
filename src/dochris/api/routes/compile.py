@@ -9,7 +9,7 @@ from collections.abc import Callable
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from dochris.api.compile_jobs import CompileJobManager, JobPersistenceError
+from dochris.api.compile_jobs import CompileJob, CompileJobManager, JobPersistenceError
 from dochris.api.job_repository import build_repository
 from dochris.api.schemas import (
     CompileJobFailuresResponse,
@@ -52,11 +52,9 @@ async def compile_documents(req: CompileRequest, request: Request) -> CompileRes
             return active_job.as_response()
 
     workspace = get_default_workspace()
-    pending = get_all_manifests(workspace, status="ingested")
-    total_to_compile = len(pending)
-
-    if req.limit:
-        total_to_compile = min(total_to_compile, req.limit)
+    pending = get_all_manifests(workspace, status="ingested")[: req.limit]
+    targets = {m["id"]: m.get("content_hash") or "" for m in pending}
+    total_to_compile = len(targets)
 
     if total_to_compile == 0:
         return CompileResponse(
@@ -78,8 +76,10 @@ async def compile_documents(req: CompileRequest, request: Request) -> CompileRes
             lambda **kwargs: _run_compile_task(
                 req.concurrency,
                 req.limit,
+                source_hashes=targets,
                 **kwargs,
             ),
+            source_hashes=targets,
             concurrency=req.concurrency,
             limit=req.limit,
             timeout_seconds=_compile_timeout_seconds(),
@@ -165,6 +165,32 @@ async def get_compile_job_failures(job_id: str, request: Request) -> CompileJobF
     )
 
 
+def _retry_targets(source: CompileJob) -> dict[str, str]:
+    """失败项、未完成项只能来自原批次。无快照的旧任务只认明确失败的 ID。"""
+    original = source.source_hashes
+    ids = (
+        set(source.failed_files)
+        if original is None or source.status == "completed_with_errors"
+        else set(original)
+    )
+    if not ids:
+        return {}
+    # 旧任务无法校验 ID 是否被复用，不能将新上传的 ingested 文档视作失败项。
+    eligible = {"failed"} if original is None else {"ingested", "failed"}
+    targets = {}
+    for manifest in get_all_manifests(get_default_workspace()):
+        src_id = manifest["id"]
+        if src_id not in ids or manifest.get("status") not in eligible:
+            continue
+        content_hash = manifest.get("content_hash") or ""
+        if original is not None and original.get(src_id) != content_hash:
+            continue
+        targets[src_id] = content_hash
+        if len(targets) == source.limit:
+            break
+    return targets
+
+
 @router.post(
     "/compile/jobs/{job_id}/retry",
     response_model=CompileResponse,
@@ -184,14 +210,16 @@ async def retry_compile_job(job_id: str, request: Request) -> CompileResponse:
     if manager.active() is not None:
         raise HTTPException(status_code=409, detail="已有编译任务正在运行")
 
-    pending = get_all_manifests(get_default_workspace(), status="ingested")
-    total_to_compile = len(pending)
-    if source.limit:
-        total_to_compile = min(total_to_compile, source.limit)
+    targets = _retry_targets(source)
+    total_to_compile = len(targets)
     if total_to_compile == 0:
         return CompileResponse(
             status="no_work",
-            message="没有待重试的文档",
+            message=(
+                "旧任务缺少可核对的失败记录，请检查文件列表后重新发起编译"
+                if source.source_hashes is None
+                else "原任务中没有可重试的文档"
+            ),
             total=0,
             concurrency=source.concurrency,
             limit=source.limit,
@@ -205,8 +233,10 @@ async def retry_compile_job(job_id: str, request: Request) -> CompileResponse:
             lambda **kwargs: _run_compile_task(
                 source.concurrency,
                 source.limit,
+                source_hashes=targets,
                 **kwargs,
             ),
+            source_hashes=targets,
             concurrency=source.concurrency,
             limit=source.limit,
             attempt=source.attempt + 1,
@@ -269,6 +299,7 @@ async def _run_compile_task(
     concurrency: int,
     limit: int | None,
     *,
+    source_hashes: dict[str, str],
     progress_callback: Callable[..., None],
 ) -> None:
     """后台执行编译任务，避免长时间占用 HTTP 请求"""
@@ -277,4 +308,5 @@ async def _run_compile_task(
         limit=limit,
         dry_run=False,
         progress_callback=progress_callback,
+        source_hashes=source_hashes,
     )

@@ -6,7 +6,7 @@
 - mrr：第一个正确结果的倒数排名（Mean Reciprocal Rank）
 - ndcg@k：归一化折损累积增益（Normalized Discounted Cumulative Gain）
 
-所有指标值域 [0, 1]，越高越好。
+质量指标的值域为 [0, 1]，越高越好。汇总时同时给出实际评分数和失败统计。
 
 用法：
     metrics = compute_retrieval_metrics(
@@ -14,12 +14,13 @@
         expected_ids=["SRC-0001", "SRC-0004"],
         k=5,
     )
-    # metrics = {"recall@5": 0.5, "precision@5": 0.333, "mrr": 1.0, "ndcg@5": 0.5}
+    # metrics = {"recall@5": 0.5, "precision@5": 0.2, "mrr": 1.0, "ndcg@5": 0.6131}
 """
 
 from __future__ import annotations
 
 import math
+from collections import Counter
 
 from dochris.eval.schemas import QueryEvidence, RAGEvalResult, RAGEvalSample
 
@@ -158,18 +159,20 @@ def compute_generation_metrics(
         combined_evidence |= terms
 
     # faithfulness：逐句检查是否有证据词支持
-    sentences = [s for s in re.split(r"[。！？!?\n.]", answer) if len(s.strip()) >= 2]
+    # 引用标号只用于核验编号。标号本身不能证明回答内容获得证据支持。
+    plain_answer = re.sub(r"\[S\d+\]", "", answer)
+    sentences = [s for s in re.split(r"[。！？!?\n.]", plain_answer) if len(s.strip()) >= 2]
     faithfulness = 0.0
     if sentences:
         supported = 0
         for sentence in sentences:
             s_terms = _terms(sentence)
-            if s_terms & combined_evidence or "[s" in sentence.lower():
+            if s_terms & combined_evidence:
                 supported += 1
         faithfulness = supported / len(sentences)
 
     # answer relevance：问题关键词被回答覆盖的比例
-    answer_terms = _terms(answer)
+    answer_terms = _terms(plain_answer)
     answer_relevance = (
         len(question_terms & answer_terms) / len(question_terms) if question_terms else 0.0
     )
@@ -184,7 +187,8 @@ def compute_generation_metrics(
     refs = re.findall(r"\[S(\d+)\]", answer)
     citation_correctness = 0.0
     if refs:
-        valid = sum(1 for r in refs if int(r) >= 1 and int(r) <= len(evidence))
+        labels = {str(i) for i in range(1, len(evidence) + 1)}
+        valid = sum(r in labels for r in refs)
         citation_correctness = valid / len(refs)
 
     return {
@@ -212,8 +216,8 @@ def evaluate_sample(
     Returns:
         RAGEvalResult 含指标和失败归因
     """
-    # 提取检索到的 manifest_id 列表
-    retrieved_ids = [e.manifest_id for e in evidence if e.manifest_id is not None]
+    # 无来源编号的结果仍占据原始排名，不能让后面的证据自动前移。
+    retrieved_ids = [e.manifest_id or "" for e in evidence[:k]]
 
     # 计算检索指标
     metrics = compute_retrieval_metrics(
@@ -241,28 +245,35 @@ def evaluate_sample(
         evidence=evidence,
         metrics=metrics,
         failures=failures,
+        expected_source_ids=list(sample.expected_source_ids),
     )
 
 
 def aggregate_metrics(results: list[RAGEvalResult]) -> dict[str, float]:
-    """聚合多条评估结果的指标均值。
+    """按实际获得评分的样本计算均值，并单列分母与失败情况。
 
-    Args:
-        results: 评估结果列表
-
-    Returns:
-        均值指标字典
+    每个失败类型按样本去重。查询异常与没有标注的问题都不能用零分替代，
+    前者计入查询失败率，后者只跳过不适用的指标。
     """
     if not results:
         return {}
 
     all_metrics: dict[str, list[float]] = {}
+    failures: Counter[str] = Counter()
     for r in results:
+        failures.update({reason.partition(":")[0] for reason in r.failures})
         for key, value in r.metrics.items():
             all_metrics.setdefault(key, []).append(value)
 
-    summary: dict[str, float] = {}
+    summary: dict[str, float] = {
+        "failed_samples": sum(bool(r.failures) for r in results),
+        "query_error_count": failures["query_error"],
+        "query_error_rate": round(failures["query_error"] / len(results), 4),
+    }
+    for reason, count in failures.items():
+        summary[f"{reason}_count"] = count
     for key, values in all_metrics.items():
         summary[f"avg_{key}"] = round(sum(values) / len(values), 4)
+        summary[f"count_{key}"] = len(values)
 
     return summary

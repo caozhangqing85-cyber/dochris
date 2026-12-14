@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, HTTPException, Query, Response
 
 from dochris.api.preview import preview_envelope
-from dochris.manifest import get_all_manifests, update_manifest_status
+from dochris.manifest import get_all_manifests, get_manifest, update_manifest_status
 from dochris.settings import get_settings
 
 logger = logging.getLogger(__name__)
@@ -91,3 +94,57 @@ async def reset_failed_manifests(
     for m in resettable:
         update_manifest_status(workspace, str(m["id"]), "ingested")
     return {"reset_count": len(resettable)}
+
+
+_PREVIEW_MAX_BYTES = 2 * 1024 * 1024
+
+
+@router.get("/manifests/{src_id}/source")
+def preview_source(
+    src_id: str, response: Response, source_hash: str | None = None
+) -> dict[str, str]:
+    """只读预览已导入的托管文本。不接受路径，也不回退读取外部 source_path。"""
+    missing = HTTPException(status_code=404, detail="无法打开托管原文。请在本机核对源文件。")
+    if not re.fullmatch(r"SRC-[0-9]{4,}", src_id):
+        raise missing
+    workspace = get_settings().workspace.resolve()
+    try:
+        record = get_manifest(workspace, src_id)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=409, detail="来源记录已损坏，无法核对原文。") from exc
+    if (
+        not isinstance(record, dict)
+        or record.get("id") != src_id
+        or not isinstance(record.get("file_path"), str)
+    ):
+        raise missing
+    if source_hash is not None and source_hash != record.get("content_hash"):
+        raise HTTPException(status_code=409, detail="来源版本已变更，请重新查询后核对原文。")
+    relative = Path(record["file_path"])
+    if relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("raw",):
+        raise missing
+    try:
+        path = (workspace / relative).resolve(strict=True)
+        if not path.is_relative_to(workspace / "raw") or not path.is_file():
+            raise missing
+        if path.suffix.lower() not in {".md", ".markdown", ".txt", ".rst"}:
+            raise HTTPException(
+                status_code=415, detail="暂不支持在线预览此格式，请打开本地原文件。"
+            )
+        with path.open("rb") as source:
+            contents = source.read(_PREVIEW_MAX_BYTES + 1)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise missing from exc
+    if len(contents) > _PREVIEW_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="原文超过 2 MiB，请在本机查看。")
+    digest = hashlib.sha256(contents).hexdigest()
+    if digest != record.get("content_hash"):
+        raise HTTPException(
+            status_code=409, detail="无法确认原文与导入时一致，请核对文件并重新导入。"
+        )
+    try:
+        text = contents.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=415, detail="仅支持 UTF-8 编码的原文。") from exc
+    response.headers["Cache-Control"] = "no-store"
+    return {"id": src_id, "filename": path.name, "text": text, "sha256": digest}

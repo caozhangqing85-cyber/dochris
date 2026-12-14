@@ -6,11 +6,13 @@ import hashlib
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
+import re
+from collections.abc import AsyncIterator, Mapping
 from typing import Any, Literal, cast
 
 from dochris.llm import get_provider
 from dochris.llm.base import BaseLLMProvider
+from dochris.phases.query_pipeline import InsufficientEvidence
 from dochris.phases.query_utils import (
     DATA_PATH,
     MANIFESTS_PATH,
@@ -21,7 +23,11 @@ from dochris.phases.query_utils import (
     _extract_concept,
     _extract_summary,
     _has_strong_keyword_evidence,
+    _iter_manifest_concepts,
     _keyword_search,
+    _manifest_snapshot,
+    _source_available,
+    _SourceInfo,
     _split_query_terms,
 )
 from dochris.plugin import get_plugin_manager
@@ -147,10 +153,7 @@ def _search_manifest_concepts(query: str, top_k: int = 5) -> list[dict]:
     Returns:
         匹配的概念列表
     """
-    if not MANIFESTS_PATH.exists():
-        return []
-
-    import json
+    from dochris.manifest import iter_source_manifests
 
     results: list[dict] = []
     query_lower = query.lower()
@@ -159,34 +162,10 @@ def _search_manifest_concepts(query: str, top_k: int = 5) -> list[dict]:
     if not query_terms:
         return []
 
-    for manifest_file in MANIFESTS_PATH.glob("SRC-*.json"):
-        try:
-            with open(manifest_file, encoding="utf-8") as f:
-                m = json.load(f)
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+    for m in iter_source_manifests(MANIFESTS_PATH):
+        if not _source_available(m):
             continue
-
-        compiled = m.get("compiled_summary")
-        if not compiled or not isinstance(compiled, dict):
-            continue
-
-        raw_concepts = compiled.get("concepts", [])
-        if not isinstance(raw_concepts, list):
-            continue
-
-        for concept in raw_concepts:
-            if isinstance(concept, dict):
-                name = str(concept.get("name", "") or "").strip()
-                explanation = str(concept.get("explanation", "") or "").strip()
-            elif isinstance(concept, str) and concept.strip():
-                name = concept.strip()
-                explanation = ""
-            else:
-                continue
-
-            if not name:
-                continue
-
+        for name, explanation in _iter_manifest_concepts(m):
             name_lower = name.lower()
             expl_lower = explanation.lower()
 
@@ -211,7 +190,8 @@ def _search_manifest_concepts(query: str, top_k: int = 5) -> list[dict]:
                         "content": explanation,
                         "score": score,
                         "source": "outputs",
-                        "manifest_id": m.get("id"),
+                        "manifest_id": m["id"],
+                        "source_hash": m.get("content_hash") or None,
                     }
                 )
 
@@ -346,7 +326,12 @@ def retrieve_candidates(
             normalized_score=normalize_score(raw_score, "keyword"),
             channel_rank=i + 1,
             manifest_id=item.get("manifest_id"),
-            metadata={"name": item.get("name", ""), "title": item.get("title", "")},
+            metadata={
+                "name": item.get("name", ""),
+                "title": item.get("title", ""),
+                "source_hash": item.get("source_hash"),
+                "file_path": item.get("file_path", ""),
+            },
         )
         candidates.append(c)
 
@@ -364,7 +349,11 @@ def retrieve_candidates(
             normalized_score=normalize_score(raw_score, "keyword"),
             channel_rank=i + 1,
             manifest_id=item.get("manifest_id"),
-            metadata={"title": item.get("title", "")},
+            metadata={
+                "title": item.get("title", ""),
+                "source_hash": item.get("source_hash"),
+                "file_path": item.get("file_path", ""),
+            },
         )
         candidates.append(c)
 
@@ -389,7 +378,7 @@ def retrieve_candidates(
             normalized_score=normalize_score(raw_score, score_kind, raw_distance),
             channel_rank=i + 1,
             manifest_id=item.get("manifest_id"),
-            metadata={"type": item.get("type", "")},
+            metadata={"type": item.get("type", ""), "source_hash": item.get("source_hash")},
         )
         candidates.append(c)
 
@@ -490,6 +479,47 @@ def rerank_candidates(
 # ============================================================
 
 
+def _vector_hit(
+    raw_id: str,
+    metadata: Mapping[str, Any],
+    text: str,
+    distance: float,
+    sources: dict[str, _SourceInfo],
+) -> dict | None:
+    """编译器在摘要、概念和分块向量里都记录了来源编号与原始标题。"""
+    source = metadata.get("source") or metadata.get("name") or metadata.get("file") or "unknown"
+    src_id = metadata.get("manifest_id") or _extract_manifest_id(raw_id)
+    if not isinstance(source, str) or (src_id and not isinstance(src_id, str)):
+        return None
+    if not src_id and metadata.get("source") and source in sources:
+        src_id = source
+    info = sources.get(src_id) if src_id else None
+    # 编译器写入的向量同时带编号和来源。旧版手工向量只有自由格式名称。
+    if (
+        info is None
+        and src_id
+        and metadata.get("source") == src_id
+        and re.fullmatch(r"SRC-\d+_(?:summary|concept_\d+|chunk_\d+)", raw_id)
+    ):
+        return None
+    if info:
+        if not info.available:
+            return None
+        title = metadata.get("title")
+        if info.title and isinstance(title, str) and title.strip() and title.strip() != info.title:
+            return None
+        if info.source_hash and metadata.get("source_hash") not in (None, "", info.source_hash):
+            return None
+    return {
+        "text": text[:500],
+        "source": source,
+        "score": distance,
+        "type": "vector",
+        "manifest_id": src_id,
+        "source_hash": info.source_hash if info else None,
+    }
+
+
 def vector_search(
     query: str,
     top_k: int = 5,
@@ -541,6 +571,7 @@ def vector_search(
                 logger.debug("No ChromaDB collections found")
             return []
 
+        _, sources = _manifest_snapshot()
         all_results: list[dict] = []
         for col in collections:
             try:
@@ -552,23 +583,10 @@ def vector_search(
                     for i, doc in enumerate(results["documents"][0]):
                         metadata = results["metadatas"][0][i] if results["metadatas"] else {}
                         raw_id = results["ids"][0][i] if results.get("ids") else ""
-                        # 适配多后端 metadata schema（source/name/file）+ 从 id 提取 manifest_id
-                        source = (
-                            metadata.get("source")
-                            or metadata.get("name")
-                            or metadata.get("file")
-                            or "unknown"
-                        )
-                        manifest_id = metadata.get("manifest_id") or _extract_manifest_id(raw_id)
-                        all_results.append(
-                            {
-                                "text": doc[:500],
-                                "source": source,
-                                "score": results["distances"][0][i] if results["distances"] else 0,
-                                "type": "vector",
-                                "manifest_id": manifest_id,
-                            }
-                        )
+                        distance = results["distances"][0][i] if results["distances"] else 0
+                        hit = _vector_hit(raw_id, metadata or {}, doc, distance, sources)
+                        if hit:
+                            all_results.append(hit)
             except Exception as e:
                 if logger:
                     logger.warning(f"ChromaDB query error: {e}")
@@ -641,6 +659,7 @@ def _vector_search_with_store(
 
         min_trust = get_settings().query_min_trust_level or ""
 
+        _, sources = _manifest_snapshot()
         all_results: list[dict] = []
         for collection in collections:
             try:
@@ -653,27 +672,15 @@ def _vector_search_with_store(
                     where=where,
                 )
                 for r in results:
-                    metadata = r.get("metadata", {})
-                    raw_id = r.get("id", "")
-                    # 适配多后端的 metadata schema：
-                    # - summaries/concepts: metadata.name + id 含 "summary:SRC-NNNN" 前缀
-                    # - chunks: metadata.source + metadata.manifest_id
-                    source = (
-                        metadata.get("source")
-                        or metadata.get("name")
-                        or metadata.get("file")
-                        or "unknown"
+                    hit = _vector_hit(
+                        r.get("id", ""),
+                        r.get("metadata") or {},
+                        r.get("document", ""),
+                        r.get("distance", 0),
+                        sources,
                     )
-                    manifest_id = metadata.get("manifest_id") or _extract_manifest_id(raw_id)
-                    all_results.append(
-                        {
-                            "text": r.get("document", "")[:500],
-                            "source": source,
-                            "score": r.get("distance", 0),
-                            "type": "vector",
-                            "manifest_id": manifest_id,
-                        }
-                    )
+                    if hit:
+                        all_results.append(hit)
             except Exception as e:
                 if logger:
                     logger.warning(f"Vector store query error on {collection}: {e}")
@@ -723,6 +730,17 @@ def _sanitize_wiki_links(answer: str, valid_concepts: set[str]) -> str:
     return _re.sub(r"\[\[([^\]]+)\]\]", _replace, answer)
 
 
+def summary_evidence_text(item: dict) -> str:
+    """生成与评测共用的摘要证据。重排后可能只剩 content 字段。"""
+    key_points = item.get("key_points") or []
+    body = item.get("one_line") or ""
+    if not body and not key_points:
+        body = item.get("content") or item.get("text") or ""
+    lines = [f"**{item.get('title', '')}**: {body}"]
+    lines.extend(f"  - {point}" for point in key_points)
+    return "\n".join(lines)
+
+
 def build_answer_context(
     concepts: list[dict],
     summaries: list[dict],
@@ -753,6 +771,7 @@ def build_answer_context(
             context_parts.append(f"[S{source_idx}] **{name}**: {definition}")
             source_map[f"S{source_idx}"] = SourceRef(
                 manifest_id=c.get("manifest_id"),
+                source_hash=c.get("source_hash"),
                 source=c.get("source", ""),
                 channel="concept",
                 text_hash=hashlib.sha256(definition.encode()).hexdigest()[:12],
@@ -763,16 +782,14 @@ def build_answer_context(
         context_parts.append("\n### 相关资料\n")
         for s in summaries:
             source_idx += 1
-            title = s.get("title", "")
-            one_line = s.get("one_line", "")
-            context_parts.append(f"[S{source_idx}] **{title}**: {one_line}")
-            for kp in s.get("key_points", []):
-                context_parts.append(f"  - {kp}")
+            evidence = summary_evidence_text(s)
+            context_parts.append(f"[S{source_idx}] {evidence}")
             source_map[f"S{source_idx}"] = SourceRef(
                 manifest_id=s.get("manifest_id"),
+                source_hash=s.get("source_hash"),
                 source=s.get("source", ""),
                 channel="summary",
-                text_hash=hashlib.sha256((one_line + title).encode()).hexdigest()[:12],
+                text_hash=hashlib.sha256(evidence.encode()).hexdigest()[:12],
                 score=float(s.get("score", 0)),
             )
 
@@ -784,6 +801,7 @@ def build_answer_context(
             context_parts.append(f"[S{source_idx}] [来源: {v.get('source', '')}] {text}")
             source_map[f"S{source_idx}"] = SourceRef(
                 manifest_id=v.get("manifest_id"),
+                source_hash=v.get("source_hash"),
                 source=v.get("source", ""),
                 channel="vector",
                 text_hash=hashlib.sha256(text.encode()).hexdigest()[:12],
@@ -880,7 +898,7 @@ async def generate_answer_async(
     settings = get_settings()
     cache_key = query_cache_key(query, context)
     cached = load_query_cache(settings.cache_dir, cache_key)
-    if cached is not None:
+    if isinstance(cached, str) and cached.strip():
         logger.info(f"Query cache hit for: {query[:50]}...")
         return cached
 
@@ -894,14 +912,17 @@ async def generate_answer_async(
         )
         if not answer:
             return None
-        answer = answer.strip()
 
         # Layer 3: 后处理验证，清除虚假 wiki-link
-        answer = _sanitize_wiki_links(answer, all_known)
+        answer = _sanitize_wiki_links(answer, all_known).strip()
+        if not answer:
+            return None
 
         # 保存到缓存
         save_query_cache(settings.cache_dir, cache_key, answer)
         return answer
+    except InsufficientEvidence:
+        raise
     except Exception as e:
         logger.error(f"LLM API error: {e}")
         return None
@@ -949,7 +970,7 @@ async def generate_answer_stream_async(
     settings = get_settings()
     cache_key = query_cache_key(query, context)
     cached = load_query_cache(settings.cache_dir, cache_key)
-    if cached is not None:
+    if isinstance(cached, str) and cached.strip():
         logger.info(f"Query cache hit (stream) for: {query[:50]}...")
         yield cached
         return
@@ -967,9 +988,9 @@ async def generate_answer_stream_async(
         yield chunk
 
     # 后处理并缓存完整回答
-    answer = "".join(full_answer).strip()
-    answer = _sanitize_wiki_links(answer, all_known)
-    save_query_cache(settings.cache_dir, cache_key, answer)
+    answer = _sanitize_wiki_links("".join(full_answer), all_known).strip()
+    if answer:
+        save_query_cache(settings.cache_dir, cache_key, answer)
 
 
 # ============================================================

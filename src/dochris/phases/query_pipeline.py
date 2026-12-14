@@ -35,6 +35,10 @@ _NO_CONTEXT_ANSWER = "未找到相关内容。请尝试其他关键词。"
 _LLM_UNAVAILABLE_ANSWER = "（LLM 不可用，请检查 API 认证配置。）"
 
 
+class InsufficientEvidence(Exception):
+    """生成器在输出前明确判定现有证据不足以回答。"""
+
+
 class QueryPipelineError(RuntimeError):
     """查询管线类型化错误。"""
 
@@ -95,7 +99,7 @@ def extract_citations(
     Returns:
         (citations, unresolved_refs):
           - citations: 去重后的引用列表（按首次出现顺序），
-            每项含 ref/manifest_id/source/channel/text_hash/score
+            每项含 ref/manifest_id/source/channel/text_hash/source_hash/score
           - unresolved_refs: 引用了但不存在于 source_map 的编号
     """
     citations: list[dict[str, Any]] = []
@@ -115,6 +119,7 @@ def extract_citations(
             {
                 "ref": ref,
                 "manifest_id": source_ref.manifest_id,
+                "source_hash": source_ref.source_hash,
                 "source": source_ref.source,
                 "channel": source_ref.channel,
                 "text_hash": source_ref.text_hash,
@@ -272,15 +277,19 @@ class QueryPipeline:
             provider = self._cb.provider_factory(logger)
             if provider is not None and self._cb.generate is not None:
                 with span("query.generate", mode=mode):
-                    answer = await self._cb.generate(
-                        query,
-                        result.get("concepts", []),
-                        result.get("summaries", []),
-                        result.get("vector_results", []),
-                        provider,
-                        logger,
-                        context=context,
-                    )
+                    try:
+                        answer = await self._cb.generate(
+                            query,
+                            result.get("concepts", []),
+                            result.get("summaries", []),
+                            result.get("vector_results", []),
+                            provider,
+                            logger,
+                            context=context,
+                        )
+                    except InsufficientEvidence:
+                        result["abstained"] = True
+                        answer = None
             else:
                 answer = _LLM_UNAVAILABLE_ANSWER
                 # 机器可读标志：前端据此把提示渲染成告警卡片而非普通回答
@@ -383,6 +392,7 @@ class QueryPipeline:
 
         final_answer = ""
         llm_unavailable = False
+        abstained = False
         if not has_context:
             final_answer = _NO_CONTEXT_ANSWER
             yield PipelineEvent("answer_delta", {"text": final_answer})
@@ -395,24 +405,30 @@ class QueryPipeline:
             else:
                 chunks: list[str] = []
                 generation_start = time.perf_counter()
-                async for chunk in self._cb.generate_stream(
-                    query,
-                    result.get("concepts", []),
-                    result.get("summaries", []),
-                    result.get("vector_results", []),
-                    provider,
-                    logger,
-                    context=context,
-                ):
-                    if first_token_seconds is None:
-                        first_token_seconds = time.perf_counter() - generation_start
-                    chunks.append(chunk)
-                    yield PipelineEvent("answer_delta", {"text": chunk})
+                try:
+                    async for chunk in self._cb.generate_stream(
+                        query,
+                        result.get("concepts", []),
+                        result.get("summaries", []),
+                        result.get("vector_results", []),
+                        provider,
+                        logger,
+                        context=context,
+                    ):
+                        if first_token_seconds is None:
+                            first_token_seconds = time.perf_counter() - generation_start
+                        chunks.append(chunk)
+                        yield PipelineEvent("answer_delta", {"text": chunk})
+                except InsufficientEvidence:
+                    if chunks:
+                        # 已发出的片段无法撤回，必须让传输层按流中断处理。
+                        raise
+                    abstained = True
                 generation_seconds = time.perf_counter() - generation_start
                 # 与非流式一致的后处理（wiki-link 白名单清理），保证最终文本一致
                 from dochris.phases.query_engine import _sanitize_wiki_links
 
-                final_answer = _sanitize_wiki_links("".join(chunks).strip(), whitelist)
+                final_answer = _sanitize_wiki_links("".join(chunks), whitelist).strip()
 
         citations, unresolved = extract_citations(final_answer, source_map)
         done_timings = self._phase_timings(
@@ -432,6 +448,7 @@ class QueryPipeline:
                 "citations": citations,
                 "unresolved_refs": unresolved,
                 "llm_unavailable": llm_unavailable,
+                **({"abstained": True} if abstained else {}),
             },
         )
 

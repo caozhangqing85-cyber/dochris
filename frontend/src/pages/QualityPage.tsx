@@ -1,3 +1,5 @@
+import { Link } from 'react-router-dom'
+import SourceReader from '@/components/SourceReader'
 import { useEffect, useState, useCallback, useMemo } from 'react'
 import { Target, TrendingUp, Award, AlertTriangle, RefreshCw, RotateCcw, ShieldCheck, Shield, ShieldQuestion, ShieldAlert, ChevronDown, ChevronUp } from 'lucide-react'
 import { getStatus, resetLowQuality, getManifests } from '@/lib/api'
@@ -81,7 +83,23 @@ export default function QualityPage() {
   const failedPct = total ? Math.round((failed / total) * 100) : 0
   const ingestedPct = total ? Math.round((ingested / total) * 100) : 0
   const promotedPct = total ? Math.round((promoted / total) * 100) : 0
-  const qualityScores = manifests
+  const coverage = total ? Math.round(((compiled + promoted) / total) * 100) : 0
+  const completed = manifests.filter(f => ['compiled', 'promoted', 'promoted_to_wiki'].includes(f.status))
+  const reviews = manifests.flatMap(file => {
+    const summary = file.compiled_summary
+    const issues: string[] = []
+    if (file.status === 'failed' || file.status === 'compile_failed') {
+      issues.push('编译失败')
+    } else if (['compiled', 'promoted', 'promoted_to_wiki'].includes(file.status)) {
+      if (typeof file.quality_score === 'number' && file.quality_score < threshold) {
+        issues.push(`${file.quality_score} 分，低于 ${threshold} 分`)
+      }
+      if (summary?.lint?.passed === false) issues.push('格式检查未通过')
+      if (summary?.provenance?.overall_label === 'ambiguous') issues.push('来源不明')
+    }
+    return issues.length ? [{ file, issues }] : []
+  })
+  const qualityScores = completed
     .map((manifest) => manifest.quality_score)
     .filter((score): score is number => typeof score === 'number' && Number.isFinite(score))
   const averageQualityScore = qualityScores.length
@@ -149,6 +167,25 @@ export default function QualityPage() {
         <StatCard label="质量阈值" value={threshold} color="var(--status-info)" icon={<Award size={18} />} />
       </div>
 
+      {reviews.length > 0 && (
+        <section className="review-list">
+          <h2>需要核对 · {reviews.length}</h2>
+          <p>展开对照摘要与原文。分数反映摘要结构，事实是否准确仍需核对。</p>
+          {reviews.map(({ file, issues }) => (
+            <details key={file.id}>
+              <summary><strong>{file.title}</strong><span>{issues.join(' · ')}</span></summary>
+              <div className="review-body">
+                <p>{file.id} · {file.error_message || file.compiled_summary?.one_line || '暂无摘要，请核对原文与编译记录。'}</p>
+                {Array.isArray(file.compiled_summary?.lint?.issues) && file.compiled_summary.lint.issues.map((issue, i) =>
+                  <p key={i} title={issue.rule}>{issue.severity === 'error' ? '需修正' : '提醒'} · {issue.message.replace('key_points（关键要点）', '关键要点').replace('concepts（概念列表）', '概念列表')}</p>
+                )}
+                <SourceReader id={file.id} />
+                <Link className="workflow-link" to="/compile">查看编译记录</Link>
+              </div>
+            </details>
+          ))}
+        </section>
+      )}
       <SectionHeader title="编译状态分布" />
       <div style={{ borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)', border: '1px solid var(--border-default)', marginBottom: 'var(--space-6)', background: 'var(--bg-card)', boxShadow: 'var(--shadow-sm)' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
@@ -156,7 +193,7 @@ export default function QualityPage() {
             <div key={b.label} style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
               <span style={{ width: '48px', fontSize: 'var(--text-xs)', textAlign: 'right', color: 'var(--text-dimmed)', fontWeight: 400 }}>{b.label}</span>
               <div style={{ flex: 1, height: '22px', borderRadius: '4px', overflow: 'hidden', background: 'var(--bg-elevated)' }}>
-                <div style={{ height: '100%', borderRadius: '4px', width: `${Math.max(b.pct, 2)}%`, background: b.bg, borderLeft: `2px solid ${b.color}`, transition: 'width 0.4s ease' }} />
+                <div style={{ height: '100%', borderRadius: '4px', display: b.pct ? 'block' : 'none', width: `${b.pct}%`, background: b.bg, borderLeft: `2px solid ${b.color}`, transition: 'width 0.4s ease' }} />
               </div>
               <span style={{ width: '36px', fontSize: 'var(--text-xs)', textAlign: 'right', fontWeight: 500, color: 'var(--text-muted)' }}>{b.pct}%</span>
             </div>
@@ -182,26 +219,9 @@ export default function QualityPage() {
             background: 'var(--bg-card)', fontSize: 'var(--text-sm)',
             color: 'var(--text-secondary)', lineHeight: 'var(--leading-relaxed)',
           }}>
-            <p style={{ margin: '0 0 var(--space-3)', fontWeight: 600, color: 'var(--text-primary)' }}>评分维度（总分 100）</p>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--space-2)' }}>
-              {[
-                ['结构完整性', '摘要是否包含 one_line、key_points、detailed_summary'],
-                ['信息密度', '关键术语、方法论、核心概念的数量'],
-                ['学习价值', '是否包含可操作的学习建议和知识增量'],
-                ['语言质量', '语法正确性、表达清晰度、无模板化痕迹'],
-                ['概念质量', '概念命名是否准确、解释是否充分'],
-                ['整体一致性', '各部分之间是否逻辑自洽、无矛盾'],
-                ['信息覆盖', '是否完整覆盖原文的关键要点'],
-              ].map(([dim, desc]) => (
-                <div key={dim} style={{ padding: 'var(--space-2) 0', borderBottom: '1px solid var(--border-subtle)' }}>
-                  <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{dim}</span>
-                  <span style={{ display: 'block', fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)', marginTop: '2px' }}>{desc}</span>
-                </div>
-              ))}
-            </div>
-            <p style={{ margin: 'var(--space-3) 0 0', fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)' }}>
-              质量阈值默认 85 分。低于阈值的文件可通过「重置低质量」重新编译。
-            </p>
+            <p style={{ margin: '0 0 var(--space-3)', fontWeight: 600, color: 'var(--text-primary)' }}>如何理解分数</p>
+            <p>系统检查详细摘要长度、关键要点、学习价值、信息密度、一句话概括和概念，并对模板化内容扣分。</p>
+            <p>当前阈值为 {threshold} 分。先检查原文是否完整，再决定是否重置并重新编译。达标不能证明事实正确。</p>
           </div>
         )}
       </div>
@@ -209,7 +229,7 @@ export default function QualityPage() {
       {/* ── 溯源标签分布 (Layer 0) ── */}
       <SectionHeader title="溯源标签分布" />
       <div style={{ borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)', border: '1px solid var(--border-default)', marginBottom: 'var(--space-6)', background: 'var(--bg-card)', boxShadow: 'var(--shadow-sm)' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-3)' }}>
+        <div className="grid-responsive" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 'var(--space-3)' }}>
           {Object.entries(PROV_CONFIG).map(([key, cfg]) => {
             const count = provenanceStats.counts[key] || 0
             return (
@@ -233,7 +253,7 @@ export default function QualityPage() {
       {/* ── Lint 校验统计 (Layer 1) ── */}
       <SectionHeader title="Lint 校验统计" />
       <div style={{ borderRadius: 'var(--radius-lg)', padding: 'var(--space-5)', border: '1px solid var(--border-default)', marginBottom: 'var(--space-6)', background: 'var(--bg-card)', boxShadow: 'var(--shadow-sm)' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 'var(--space-3)' }}>
+        <div className="grid-responsive-3" style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 'var(--space-3)' }}>
           <div style={{ padding: 'var(--space-3)', borderRadius: 'var(--radius-lg)', background: 'var(--status-success-bg)' }}>
             <div style={{ fontSize: 'var(--text-lg)', fontWeight: 700, color: 'var(--status-success)', lineHeight: 1.2 }}>{lintStats.passed}</div>
             <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-dimmed)', fontWeight: 500 }}>Lint 通过</div>
@@ -264,9 +284,9 @@ export default function QualityPage() {
                 : '平均质量低于阈值'}
           </div>
           <div style={{ fontSize: 'var(--text-sm)', marginTop: '2px', color: 'var(--text-muted)', fontWeight: 400 }}>
-            平均质量分: {averageQualityScore === null ? '—' : averageQualityScore.toFixed(1)}
-            {' · '}编译覆盖率: {compiledPct}%
-            {' · '}已评分文件达标率: {qualityPassRate === null ? '—' : `${qualityPassRate}%`}
+            平均质量分 {averageQualityScore === null ? '—' : averageQualityScore.toFixed(1)}
+            {' · '}编译覆盖率 {coverage}%
+            {' · '}已评分文件达标率 {qualityPassRate === null ? '—' : `${qualityPassRate}%`}
           </div>
         </div>
         <button onClick={handleReset} disabled={resetting || resettableCount === 0}
